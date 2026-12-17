@@ -15,3 +15,7 @@ python/*.egg-info/
 *.svo2
 zed2i_snapshot.png
 zed2i_fusion_snapshot.png
+uv.lock
+docker/.env
+docker/cache/
+docker/config/*.json

@@ -7,6 +7,7 @@
 Python 端透過 `ctypes` 直接調用編譯好的 C ABI 動態庫，僅依賴 `numpy`，可於任意 Python 3.9–3.14+ 與 `uv` 環境無縫安裝，不依賴綁定 Python 小版本的 `pyzed` wheel。
 
 - **數據結構與座標系說明**：[English](docs/data_structures.en.md) | [繁體中文](docs/data_structures.zh-TW.md) | [简体中文](docs/data_structures.zh-CN.md)
+- **Docker 按需網路服務使用手冊**：[English](docs/docker_service.en.md) | [繁體中文](docs/docker_service.zh-TW.md) | [简体中文](docs/docker_service.zh-CN.md)
 
 ---
 

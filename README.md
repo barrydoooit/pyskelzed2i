@@ -7,6 +7,7 @@ Low-overhead native Windows & Linux C/C++17 and zero-copy Python wrapper modeled
 Because the Python package binds the compiled C ABI shared library directly via `ctypes`, it requires **only `numpy`** in Python (`>=3.9`), works cleanly with `uv` / `venv` across Python 3.9–3.14+, and never depends on Python-version-locked `pyzed` wheels.
 
 - **Data Structures & Coordinate Reference**: [English](docs/data_structures.en.md) | [繁體中文](docs/data_structures.zh-TW.md) | [简体中文](docs/data_structures.zh-CN.md)
+- **Docker On-Demand Network Service Manual**: [English](docs/docker_service.en.md) | [繁體中文](docs/docker_service.zh-TW.md) | [简体中文](docs/docker_service.zh-CN.md)
 
 ---
 
@@ -26,6 +27,7 @@ Because the Python package binds the compiled C ABI shared library directly via 
 │   ├── build_windows_sdk.ps1        # Windows x64 MSVC build & runtime staging script
 │   └── build_linux_sdk.sh           # Linux x86_64/arm64 build & runtime staging script
 ├── examples/                        # `python_sdk_demo.py`, `live_visualizer.py`, `live_fusion_visualizer.py`, `cpp_sdk_demo.cpp`
+├── docker/                          # Optional on-demand low-idle-power Docker network service (REST + WebSocket)
 └── tests/                           # Offline C++/Python ABI tests, `verify_live.py`, `verify_fusion_live.py`
 ```
 

@@ -1,0 +1,45 @@
+services:
+  zed-daemon:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: pyzedskel2/zed-service:1.0
+    container_name: pyzedskel2-service
+    restart: unless-stopped
+    network_mode: host
+    ipc: private
+    shm_size: "1g"
+    environment:
+      ZED_BIND_HOST: ${ZED_BIND_HOST:-0.0.0.0}
+      ZED_PORT: ${ZED_PORT:-8765}
+      ZED_IDLE_TIMEOUT_SEC: ${ZED_IDLE_TIMEOUT_SEC:-15}
+      ZED_API_TOKEN: ${ZED_API_TOKEN:-}
+      ZED_FUSION_CONFIG: /app/config/zed360_config.json
+      ZEDSKEL2_SDK_LIB: /opt/pyzedskel2/lib/libzedskel2_sdk.so
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
+    volumes:
+      - ./cache/zed-resources:/usr/local/zed/resources
+      - ./cache/zed-settings:/usr/local/zed/settings
+      - ./config:/app/config:ro
+      - ./app:/app/app:ro
+      - /dev/bus/usb:/dev/bus/usb
+      - /sys/bus/usb/devices:/sys/bus/usb/devices:ro
+    devices:
+      - /dev/video0:/dev/video0
+      - /dev/video1:/dev/video1
+    device_cgroup_rules:
+      - "c 81:* rmw"
+      - "c 189:* rmw"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${ZED_GPU_ID:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${ZED_PORT:-8765}/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
