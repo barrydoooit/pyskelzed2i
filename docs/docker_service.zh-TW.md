@@ -37,7 +37,7 @@
   - 若同時有多個客戶端連線，服務會取解析度、幀率、深度模式與骨架模型的聯集開啟單一硬體管線，再分別只向各客戶端轉發其所請求的模態與編碼格式。
 - **模型與校正檔持久化快取**：宿主目錄 `./cache/zed-resources`（官方模型與對應 GPU 的 TensorRT `.model2_optimized-*` 引擎）與 `./cache/zed-settings`（相機出廠校正檔 `SN<序號>.conf`）掛載入容器，首次編譯後冷喚醒通常只需約 3 秒。
 - **相容無頭伺服器驅動**：`docker/Dockerfile` 內建輕量級 `libnvcuvid.so.1` / `libnvidia-encode.so.1` 後備 stub，且排在系統函式庫搜尋路徑之後。宿主已安裝完整驅動時自動優先使用宿主原生庫；在未安裝影片編解碼套件的無頭計算伺服器上，無需修改宿主驅動即可正常執行 USB 即時採集、神經深度與 3D 骨架推論。
-- **嚴格資源隔離**：容器不使用 `--privileged`，透過 NVIDIA Container Toolkit 的 `device_ids` 僅暴露單張指定 GPU，並以 cgroup 規則限制只存取 V4L2（`81:*`）與 USB（`189:*`）。
+- **嚴格容器隔離與最小權限**：容器不使用 `--privileged`，運行於獨立 bridge 網路命名空間（透過 `ports` 僅轉發 `8765`，無法連到宿主 `127.0.0.1` 服務），移除全部 Linux capabilities（`cap_drop: [ALL]`），開啟 `no-new-privileges:true` 與唯讀根檔案系統（`read_only: true`），限制 `mem_limit: 8g` 與 `pids_limit: 1024`，僅透過 NVIDIA Container Toolkit 的 `device_ids` 暴露單張指定 GPU，並以 cgroup 規則限制只存取 V4L2（`81:*`）與 USB（`189:*`）。
 
 ---
 
@@ -94,7 +94,7 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 | 變數名稱 | 預設值 | 說明 |
 | :--- | :--- | :--- |
 | `ZED_GPU_ID` | `0` | 分配給容器的專屬 GPU。可填數字編號（如 `0`、`1`）或完整 NVIDIA UUID（從 `nvidia-smi -L` 取得，多卡主機強烈建議使用 UUID）。 |
-| `ZED_BIND_HOST` | `0.0.0.0` | 監聽位址（`network_mode: host`）。可改為 `127.0.0.1` 或特定網卡 IP 以限制存取範圍。 |
+| `ZED_BIND_HOST` | `0.0.0.0` | 宿主埠轉發綁定位址（`${ZED_BIND_HOST}:${ZED_PORT}:8765`）。可改為 `127.0.0.1` 或特定 VPN／網卡 IP 以限制存取範圍。 |
 | `ZED_PORT` | `8765` | HTTP REST 與 WebSocket（`/v1/stream`）共用 TCP 埠號。 |
 | `ZED_IDLE_TIMEOUT_SEC` | `15` | 最後一個客戶端斷線後的冷卻秒數，期滿後關閉相機並結束工作子進程。 |
 | `ZED_API_TOKEN` | *(空)* | 選用存取驗證 Token。設定後，HTTP 請求需帶入標頭 `X-Zed-Token: <token>`，WebSocket 需帶入查詢參數 `?token=<token>` 或標頭 `X-Zed-Token`。`/v1/health` 保持免驗證供 Docker 健康檢查使用。 |

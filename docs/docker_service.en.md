@@ -37,7 +37,7 @@ Key design properties:
   - Adding a `["body"]` or `["depth"]` client upgrades the active pipeline to the union of requested resolutions, frame rates, depth modes, and body models, then fans frames out to each client with only the modalities and encodings that client asked for.
 - **Persistent model & calibration cache**: Host directories `./cache/zed-resources` (downloaded official models + GPU-specific TensorRT `.model2_optimized-*` engines) and `./cache/zed-settings` (camera factory calibration `SN<serial>.conf`) are bind-mounted into the container so cold wake after the first run typically takes ~3 seconds.
 - **Headless server compatibility**: The multi-stage `docker/Dockerfile` compiles minimal fallback stubs for `libnvcuvid.so.1` and `libnvidia-encode.so.1` placed *after* system library directories in `LD_LIBRARY_PATH`. Real host NVDEC/NVENC libraries take precedence when installed; headless compute hosts without video decode/encode driver packages still run live USB ZED capture, neural depth, and 3D skeleton inference cleanly without modifying host drivers.
-- **Strict GPU isolation**: The container never uses `--privileged`. GPU access is restricted via NVIDIA Container Toolkit (`device_ids`), and device cgroup rules permit only V4L2 (`81:*`) and USB (`189:*`).
+- **Strict containment & GPU isolation**: The container never uses `--privileged`, runs in its own isolated bridge network (`ports: 8765:8765`, blocking access to host `127.0.0.1` services), drops all Linux capabilities (`cap_drop: [ALL]`), enables `no-new-privileges:true` and `read_only: true`, enforces `mem_limit: 8g` and `pids_limit: 1024`, restricts GPU visibility via NVIDIA Container Toolkit (`device_ids`), and limits device cgroups strictly to V4L2 (`81:*`) and USB (`189:*`).
 
 ---
 
@@ -94,7 +94,7 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `ZED_GPU_ID` | `0` | GPU assigned exclusively to the container. Accepts either a numeric index (`0`, `1`) or a full NVIDIA UUID (`GPU-xxxxxxxx-...` from `nvidia-smi -L`, recommended on multi-GPU hosts). |
-| `ZED_BIND_HOST` | `0.0.0.0` | Listen address (`network_mode: host`). Set to `127.0.0.1` or a specific interface IP to restrict exposure. |
+| `ZED_BIND_HOST` | `0.0.0.0` | Host interface address bound by `ports` (`${ZED_BIND_HOST}:${ZED_PORT}:8765`). Set to `127.0.0.1` or a specific VPN/LAN IP to restrict exposure. |
 | `ZED_PORT` | `8765` | TCP port for both HTTP REST and WebSocket (`/v1/stream`). |
 | `ZED_IDLE_TIMEOUT_SEC` | `15` | Cooldown seconds after the last client disconnects before closing the camera and exiting the worker process. |
 | `ZED_API_TOKEN` | *(empty)* | Optional shared secret token. When non-empty, HTTP requests must pass header `X-Zed-Token: <token>` and WebSocket clients must pass `?token=<token>` or header `X-Zed-Token`. `/v1/health` remains unauthenticated for Docker healthchecks. |

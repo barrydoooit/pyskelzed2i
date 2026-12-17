@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import uuid
@@ -28,7 +29,7 @@ manager = ZedServiceManager(idle_timeout_sec=IDLE_TIMEOUT_SEC, fusion_config_pat
 
 
 def _check_token(token: Optional[str]) -> None:
-    if API_TOKEN and token != API_TOKEN:
+    if API_TOKEN and not hmac.compare_digest(token or "", API_TOKEN):
         raise HTTPException(status_code=401, detail="Invalid or missing API token")
 
 
@@ -169,7 +170,7 @@ async def snapshot(
 async def stream_ws(ws: WebSocket) -> None:
     if API_TOKEN:
         token = ws.query_params.get("token") or ws.headers.get("x-zed-token")
-        if token != API_TOKEN:
+        if not hmac.compare_digest(token or "", API_TOKEN):
             await ws.close(code=4401, reason="Unauthorized")
             return
     await ws.accept()

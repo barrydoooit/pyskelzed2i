@@ -6,12 +6,24 @@ services:
     image: pyzedskel2/zed-service:1.0
     container_name: pyzedskel2-service
     restart: unless-stopped
-    network_mode: host
+    ports:
+      - "${ZED_BIND_HOST:-0.0.0.0}:${ZED_PORT:-8765}:8765"
     ipc: private
     shm_size: "1g"
+    mem_limit: "8g"
+    pids_limit: 1024
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+      - /root/.nv:rw,nosuid,nodev,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
-      ZED_BIND_HOST: ${ZED_BIND_HOST:-0.0.0.0}
-      ZED_PORT: ${ZED_PORT:-8765}
+      ZED_BIND_HOST: "0.0.0.0"
+      ZED_PORT: "8765"
+      OMP_NUM_THREADS: "4"
       ZED_IDLE_TIMEOUT_SEC: ${ZED_IDLE_TIMEOUT_SEC:-15}
       ZED_API_TOKEN: ${ZED_API_TOKEN:-}
       ZED_FUSION_CONFIG: /app/config/zed360_config.json
@@ -38,7 +50,7 @@ services:
               device_ids: ["${ZED_GPU_ID:-0}"]
               capabilities: [gpu]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${ZED_PORT:-8765}/v1/health"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/v1/health"]
       interval: 30s
       timeout: 5s
       retries: 3
