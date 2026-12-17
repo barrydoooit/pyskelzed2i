@@ -1,0 +1,17 @@
+.venv/
+build/
+build*/
+bin/
+lib/
+dist/
+__pycache__/
+*.py[cod]
+*.egg-info/
+python/*.egg-info/
+*.pdb
+*.obj
+.pytest_cache/
+*.svo
+*.svo2
+zed2i_snapshot.png
+zed2i_fusion_snapshot.png

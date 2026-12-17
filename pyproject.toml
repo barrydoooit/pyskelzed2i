@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyzedskel2"
+version = "1.0.0"
+description = "Zero-copy Windows and Linux C/C++17 and Python SDK wrapper for Stereolabs ZED 2i multi-modal streaming (RGB, Depth, and official 3D body tracking)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.22",
+]
+
+[project.optional-dependencies]
+viz = [
+    "opencv-python>=4.8",
+]
+dev = [
+    "pytest>=8",
+]
+
+[project.urls]
+Homepage = "https://github.com/barrydoooit/pyskelzed2i"
+Repository = "https://github.com/barrydoooit/pyskelzed2i.git"
+
+[project.scripts]
+zedskel2-demo = "zedskel2_sdk.cli:run_demo"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+
+[tool.setuptools.packages.find]
+where = ["python"]
