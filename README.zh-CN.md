@@ -8,6 +8,7 @@ Python 端通过 `ctypes` 直接调用编译后的 C ABI 动态库，仅依赖 `
 
 - **数据结构与坐标系说明**：[English](docs/data_structures.en.md) | [繁體中文](docs/data_structures.zh-TW.md) | [简体中文](docs/data_structures.zh-CN.md)
 - **Docker 按需网络服务使用手册**：[English](docs/docker_service.en.md) | [繁體中文](docs/docker_service.zh-TW.md) | [简体中文](docs/docker_service.zh-CN.md)
+- **官方 ZED SDK 5.6 修补与绕过日志**：[English](docs/zed_sdk_56_workarounds.en.md) | [繁體中文](docs/zed_sdk_56_workarounds.zh-TW.md) | [简体中文](docs/zed_sdk_56_workarounds.zh-CN.md)
 
 ---
 

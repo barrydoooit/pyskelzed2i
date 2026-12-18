@@ -8,6 +8,7 @@ Because the Python package binds the compiled C ABI shared library directly via 
 
 - **Data Structures & Coordinate Reference**: [English](docs/data_structures.en.md) | [繁體中文](docs/data_structures.zh-TW.md) | [简体中文](docs/data_structures.zh-CN.md)
 - **Docker On-Demand Network Service Manual**: [English](docs/docker_service.en.md) | [繁體中文](docs/docker_service.zh-TW.md) | [简体中文](docs/docker_service.zh-CN.md)
+- **Upstream ZED SDK 5.6 Patch & Workaround Log**: [English](docs/zed_sdk_56_workarounds.en.md) | [繁體中文](docs/zed_sdk_56_workarounds.zh-TW.md) | [简体中文](docs/zed_sdk_56_workarounds.zh-CN.md)
 
 ---
 
@@ -20,6 +21,7 @@ Because the Python package binds the compiled C ABI shared library directly via 
 ├── include/zedskel2_sdk.h           # Public C ABI (`zs2_*`, `zs2_fusion_*`) & C++17 RAII wrappers
 ├── src/zedskel2_sdk.cpp             # Multi-threaded 4-slot pinned zero-copy single-camera runtime
 ├── src/zedskel2_fusion.cpp          # Multi-camera official `sl::Fusion` zero-copy runtime
+├── src/zedskel2_cond_fix.c          # Linux LD_PRELOAD guard for ZED SDK 5.6 Fusion lost-wakeup stall
 ├── src/tools/zedskel2_visualizer.cpp# Optional C++ OpenCV live RGB + Depth + Skeleton visualizer
 ├── python/zedskel2_sdk/             # Zero-copy Python binding (`Zed2iSensor`, `Zed2iFusionSensor`, CLI)
 ├── python/pyzedskel2/               # Alias package re-exporting `zedskel2_sdk`

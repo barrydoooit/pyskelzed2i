@@ -49,5 +49,8 @@ if [[ "${STAGE_RUNTIME}" -eq 1 ]]; then
     STAGE_LIB="${HOME}/.local/share/zedskel2-runtime/lib"
     mkdir -p "${STAGE_LIB}"
     cp -a "${REPO_ROOT}/lib/libzedskel2_sdk.so"* "${STAGE_LIB}/"
-    echo "Staged runtime library to: ${STAGE_LIB}"
+    if [[ -e "${REPO_ROOT}/lib/libzedskel2_cond_fix.so" ]]; then
+        cp -a "${REPO_ROOT}/lib/libzedskel2_cond_fix.so"* "${STAGE_LIB}/"
+    fi
+    echo "Staged runtime libraries to: ${STAGE_LIB}"
 fi
