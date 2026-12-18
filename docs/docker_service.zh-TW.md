@@ -113,7 +113,23 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 {"ok": true}
 ```
 
-### 4.2 `GET /v1/status`
+### 4.2 `GET /v1/time`
+
+輕量級四時間戳（類 NTP）對時端點，供客戶端自行決定對時時機（**不會**喚醒休眠中的相機；若設定 `ZED_API_TOKEN`，需帶入標頭 `X-Zed-Token`）。回傳時間與每幀所有時間戳（`exposure_end_timestamp_ns`、`image_timestamp_ns` 等）完全共用同一個宿主 `CLOCK_REALTIME` Unix epoch 奈秒時鐘。
+
+選填查詢參數：`client_tx_ns`（客戶端發送時間整數奈秒，會原樣回傳）。
+
+```json
+{
+  "type": "time",
+  "client_tx_ns": 1797600000123456789,
+  "server_rx_ns": 1797600000125100000,
+  "server_tx_ns": 1797600000125120000,
+  "server_monotonic_ns": 84512345678901
+}
+```
+
+### 4.3 `GET /v1/status`
 
 回傳服務生命週期狀態、活躍連線清單、目前管線設定、GPU 遙測資訊（`nvidia-smi`）與 Stereolabs USB 電源狀態（`sysfs`），不會喚醒處於休眠中的相機。
 
@@ -124,7 +140,7 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 - `"cooldown"`：已無活躍客戶端，正倒數 `cooldown_remaining_sec` 準備進入休眠。
 - `"error"`：啓動失敗，詳見 `last_error`。
 
-### 4.3 `GET /v1/devices`
+### 4.4 `GET /v1/devices`
 
 於短生命週期獨立子進程中枚舉已連接的 ZED 相機清單（不讓主進程佔用 GPU 顯存）。
 
@@ -143,7 +159,7 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 }
 ```
 
-### 4.4 `POST /v1/wake`
+### 4.5 `POST /v1/wake`
 
 手動依指定參數預熱並喚醒相機（會保持運作直到呼叫 `POST /v1/sleep`，或直到有 WebSocket 客戶端連線並於之後斷線）。
 
@@ -166,13 +182,13 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 
 成功回應（`200 OK`）：`{"status": "running", "camera_meta": {...}}`。
 
-### 4.5 `POST /v1/sleep`
+### 4.6 `POST /v1/sleep`
 
 清除手動喚醒狀態。若目前無活躍串流客戶端，會立即結束工作子進程進入休眠，無需等待 `ZED_IDLE_TIMEOUT_SEC`。
 
 回應：`{"active_sessions": 0, "sleep_requested": true}`。
 
-### 4.6 `GET /v1/snapshot`
+### 4.7 `GET /v1/snapshot`
 
 按需抓取單幀（自動註冊臨時工作階段、若休眠則喚醒相機、回傳單幀後隨即註銷並於冷卻後自動休眠）。
 
@@ -243,9 +259,34 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 1. **`starting`**（JSON 文字）：收到訂閱後立即回覆，表示工作子進程正在啓動相機。
 2. **`hello`**（JSON 文字）：相機進入串流後發送，附帶 `camera_meta`（序號、解析度 `[W, H]`、`body_format`、`joint_names`、`bone_connections`、`color_intrinsics`、`baseline_m`，融合模式另含 `camera_poses`）。
 3. **`error`**（JSON 文字）：訂閱參數錯誤或相機啓動失敗時回覆並關閉連線。
-4. **串流中動態更新**：連線期間可發送 `{"type": "ping"}`（伺服器回傳 `{"type": "pong"}`），或隨時發送部分訂閱欄位（例如 `{"modalities": ["body"], "max_fps": 15}`）動態切換模態與幀率，無需重連。
+4. **動態更新與 `ping`/`pong` 對時探測**：客戶端可在**任意階段**發送 `{"type": "ping", "client_tx_ns": <int>, "seq": <any>}`——包含送出訂閱 JSON 之前（不會喚醒相機）、等待相機冷啓動的 `starting` 期間，或 30 FPS 串流進行中的任意時刻。伺服器會立即回覆：
+   ```json
+   {
+     "type": "pong",
+     "client_tx_ns": 1797600000123456789,
+     "seq": 1,
+     "server_rx_ns": 1797600000125100000,
+     "server_tx_ns": 1797600000125140000,
+     "server_monotonic_ns": 84512345678901
+   }
+   ```
+   （`client_tx_ns` 與 `seq` 皆為選填，仍完全相容舊版 `{"type": "ping"}`。）訂閱後亦可隨時發送部分訂閱欄位（例如 `{"modalities": ["body"], "max_fps": 15}`）動態切換模態與幀率，無需重連。
 
-### 5.3 影格封包格式（文字幀 vs 二進位幀）
+### 5.3 客戶端主導的時鐘同步（統一客戶端時間戳）
+
+伺服器**絕不改寫**每幀的原始時間戳（`exposure_end_timestamp_ns`、`image_timestamp_ns`、`skeleton_timestamp_ns`、`imu_timestamp_ns`、`host_receive_timestamp_ns` 始終保留服務端的真實 Unix 奈秒），也不會主動推送偏移量。客戶端可完全自主決定何時透過 `GET /v1/time` 或 WebSocket `ping` 更新時間差，並依以下四時間戳公式於本機換算：
+
+1. 客戶端記錄發送時刻 `t1`（`client_tx_ns`，可用本機牆上時鐘 `time.time_ns()` 或本機單調時鐘 `time.monotonic_ns()`）並發出探測。
+2. 伺服器於收到瞬間記錄 `t2 = server_rx_ns`，並在寫出回覆前（於 WebSocket 發送鎖內，確保影像幀排隊耗時被計入 `t3 - t2`）記錄 `t3 = server_tx_ns`。
+3. 客戶端於收到回覆瞬間記錄 `t4`，計算：
+   ```text
+   rtt_ns       = (t4 - t1) - (t3 - t2)
+   offset_ns    = ((t2 - t1) + (t3 - t4)) // 2    # 服務端時鐘 - 客戶端時鐘
+   client_ts_ns = server_ts_ns - offset_ns        # 對稱路徑下誤差上界 <= rtt_ns / 2
+   ```
+4. 建議在開始接收前或需要刷新時連續探測 8–16 次，取其中往返延遲（`rtt_ns`）最小的 3 筆偏移量取整數中位數，以排除單次網路抖動。`docker/app/client_example.py` 內附零外部依賴的 `ClockSync` 與 `sync_clock_http` 參考實作；長時間連線亦可比對 `server_monotonic_ns` 與 `server_rx_ns` 的差值變化來偵測宿主校時跳變。
+
+### 5.4 影格封包格式（文字幀 vs 二進位幀）
 
 - **純結構化數據客戶端**（`modalities` 僅包含 `body` 與／或 `imu`，不含 `color` 與 `depth`）：
   每幀以 **WebSocket Text 訊息**傳送單一 UTF-8 JSON 物件（即標頭本身）。
@@ -261,7 +302,7 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 
 JSON 標頭內含 `color_len` 與 `depth_len`（單位為位元組；未請求該模態時為 `0`）。
 
-### 5.4 標頭主要欄位
+### 5.5 標頭主要欄位
 
 - **真實硬體時間戳（奈秒）**：`exposure_end_timestamp_ns`（推薦曝光結束時間戳）、`image_timestamp_ns`、`skeleton_timestamp_ns`、`imu_timestamp_ns`、`host_receive_timestamp_ns`、`image_sync_trigger`。詳細定義、座標軸方向與關節索引請見 [數據結構與座標系說明](data_structures.zh-TW.md)。
 - **效能與同步資訊**：`frame_seq`、`width`、`height`、`sensor_fps`、`skeleton_fps`、`skeleton_infer_ms`（融合模式另含 `mean_camera_fused`、`mean_stdev_between_camera_ms`）。
@@ -280,8 +321,14 @@ python docker/app/client_example.py \
   --host 127.0.0.1 --port 8765 \
   --modalities body,color,imu \
   --mode fusion --origin-mode world \
-  --resolution hd720 --fps 30 --frames 60
+  --resolution hd720 --fps 30 --frames 60 \
+  --clock-sync-samples 8 --clock-sync-interval 0
 ```
+
+- `--clock-sync-samples N`（預設 `8`）：於送出訂閱前執行 `N` 次安靜的 `ping`/`pong` 探測，並同時印出原始 `exp_end_ns` 與換算後的 `client_exp_end_ns`（設為 `0` 可關閉）。
+- `--clock-sync-interval SEC`（預設 `0`）：串流期間每隔 `SEC` 秒自動重新探測更新時間差（`0` 表示僅啓動時同步一次）。
+- `--clock-sync-clock wall|monotonic`（預設 `wall`）：決定要對齊至客戶端 Unix 牆上時鐘（`time.time_ns`）或單調時鐘（`time.monotonic_ns`）。
+- 其他 Python 程式亦可直接從 `docker/app/client_example.py` 匯入 `ClockSync` 與 `sync_clock_http`（僅依賴標準函式庫）。
 
 ### 6.2 自訂 Python 非同步接收程式（同時解碼 RGB、深度與 3D 骨架）
 

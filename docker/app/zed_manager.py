@@ -329,10 +329,14 @@ class ZedServiceManager:
             self._reconcile_cond.notify_all()
         return {"active_sessions": active_n, "sleep_requested": active_n == 0}
 
-    def wait_until_running(self, timeout_sec: float = 240.0) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+    def wait_until_running(
+        self, timeout_sec: float = 240.0, session_id: Optional[str] = None
+    ) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
         deadline = time.monotonic() + timeout_sec
         with self._lock:
             while time.monotonic() < deadline and not self._shutdown:
+                if session_id is not None and session_id not in self._sessions:
+                    return False, None, "Session disconnected"
                 desired = self._compute_desired_profile_locked()
                 if (
                     self._state == "running"

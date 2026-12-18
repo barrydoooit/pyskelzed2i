@@ -373,11 +373,131 @@ def test_docker_worker_body_serialization() -> None:
         assert item["joint_tracking_states"][0] == int(zs2.TrackingState.TRACKED)
 
 
+def test_clock_sync_estimator() -> None:
+    import importlib.util
+
+    client_path = Path(__file__).resolve().parents[1] / "docker" / "app" / "client_example.py"
+    spec = importlib.util.spec_from_file_location("_test_client_example", client_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_test_client_example"] = mod
+    spec.loader.exec_module(mod)
+
+    ClockSync = mod.ClockSync
+
+    # 1. Exact positive offset with symmetric 2 ms RTT and 0.2 ms server processing time
+    true_offset = 123_456_789
+    cs = ClockSync(window_size=8, top_k=3)
+    t1 = 1_797_600_000_000_000_000
+    t2 = t1 + true_offset + 1_000_000
+    t3 = t2 + 200_000
+    t4 = t1 + 1_000_000 + 200_000 + 1_000_000
+    sample = cs.record_pong(t1, t2, t3, t4, server_monotonic_ns=42_000_000_000)
+    assert sample is not None
+    assert sample.rtt_ns == 2_000_000
+    assert sample.offset_ns == true_offset
+    assert cs.ready is True
+    assert cs.offset_ns == true_offset
+    assert cs.min_rtt_ns == 2_000_000
+    assert cs.to_client_ns(t1 + true_offset + 5_000_000) == t1 + 5_000_000
+
+    # 2. Exact negative offset
+    neg_offset = -87_654_321
+    cs_neg = ClockSync(window_size=8, top_k=3)
+    t2n = t1 + neg_offset + 1_500_000
+    t3n = t2n + 100_000
+    t4n = t1 + 3_100_000
+    sn = cs_neg.record_pong(t1, t2n, t3n, t4n)
+    assert sn is not None
+    assert sn.rtt_ns == 3_000_000
+    assert cs_neg.offset_ns == neg_offset
+    assert cs_neg.to_client_ns(t1 + neg_offset) == t1
+
+    # 3. Min-RTT top-k filtering rejects +50 ms asymmetric downstream jitter spikes
+    cs_jit = ClockSync(window_size=8, top_k=3)
+    base_off = 50_000_000
+    for up_ns, down_ns in (
+        (500_000, 50_500_000),  # +50 ms asymmetric spike
+        (600_000, 600_000),
+        (500_000, 500_000),
+        (550_000, 550_000),
+        (400_000, 40_400_000),  # +40 ms asymmetric spike
+    ):
+        proc_ns = 150_000
+        s = cs_jit.record_pong(t1, t1 + base_off + up_ns, t1 + base_off + up_ns + proc_ns, t1 + up_ns + proc_ns + down_ns)
+        assert s is not None
+    assert cs_jit.min_rtt_ns == 1_000_000
+    assert cs_jit.offset_ns == base_off
+
+    # 4. Large 19-digit offset (server Unix ns vs client monotonic ns) with even top_k has zero float64 rounding loss
+    big_off = 1_797_600_000_000_000_123
+    cs_mono = ClockSync(window_size=4, top_k=2, clock_fn=lambda: 500_000_000_000)
+    mt1 = 500_000_000_000
+    for rtt_half in (400_000, 450_000):
+        cs_mono.record_pong(mt1, mt1 + big_off + rtt_half, mt1 + big_off + rtt_half + 50_000, mt1 + 2 * rtt_half + 50_000)
+    assert cs_mono.offset_ns == big_off
+    assert cs_mono.to_client_ns(mt1 + big_off + 999) == mt1 + 999
+
+    # 5. Reject impossible / backward-clock / legacy-pong samples without corrupting state
+    assert cs_jit.record_pong(t1, t1 + 100, t1 + 100, t1 - 1) is None
+    assert cs_jit.record_pong(t1, t1 + 500, t1 + 400, t1 + 1000) is None
+    assert cs_jit.record_pong(t1, t1 + 100, t1 + 900, t1 + 500) is None
+    assert cs_jit.record_pong_message({"type": "pong"}, t4_ns=t1 + 1000) is None
+    assert cs_jit.offset_ns == base_off
+
+    # 6. Sliding window replaces stale offset after a full refresh burst
+    cs_win = ClockSync(window_size=4, top_k=3)
+    for _ in range(4):
+        cs_win.record_pong(t1, t1 + 10_000_000 + 500_000, t1 + 10_000_000 + 600_000, t1 + 1_100_000)
+    assert cs_win.offset_ns == 10_000_000
+    for _ in range(4):
+        cs_win.record_pong(t1, t1 + 25_000_000 + 600_000, t1 + 25_000_000 + 700_000, t1 + 1_300_000)
+    assert cs_win.offset_ns == 25_000_000
+
+
+def test_docker_server_time_protocol() -> None:
+    import asyncio
+
+    try:
+        import cv2  # noqa: F401
+        import fastapi  # noqa: F401
+    except ImportError:
+        return
+
+    docker_dir = str(Path(__file__).resolve().parents[1] / "docker")
+    if docker_dir not in sys.path:
+        sys.path.insert(0, docker_dir)
+    from app import server as srv
+
+    assert srv._extract_client_tx_ns(12345) == 12345
+    assert srv._extract_client_tx_ns(True) is None
+    assert srv._extract_client_tx_ns("12345") is None
+    assert srv._extract_client_tx_ns(None) is None
+
+    res = asyncio.run(srv.server_time(client_tx_ns=1_797_600_000_123_456_789, x_zed_token=srv.API_TOKEN or None))
+    assert res["type"] == "time"
+    assert res["client_tx_ns"] == 1_797_600_000_123_456_789
+    assert isinstance(res["server_rx_ns"], int) and res["server_rx_ns"] > 1_000_000_000_000_000_000
+    assert isinstance(res["server_tx_ns"], int) and res["server_tx_ns"] >= res["server_rx_ns"]
+    assert isinstance(res["server_monotonic_ns"], int) and res["server_monotonic_ns"] > 0
+
+    pong = srv._make_time_payload("pong", res["server_rx_ns"], client_tx_ns=999, seq=7)
+    assert pong["type"] == "pong"
+    assert pong["client_tx_ns"] == 999
+    assert pong["seq"] == 7
+    assert pong["server_tx_ns"] >= pong["server_rx_ns"]
+
+    ok, meta, err = srv.manager.wait_until_running(timeout_sec=5.0, session_id="nonexistent-session")
+    assert ok is False and meta is None and err == "Session disconnected"
+
+
 if __name__ == "__main__":
     test_public_exports_and_topologies()
     test_c_struct_abi_layout()
     test_frame_guard_and_sensor_signature()
     test_fusion_frame_guard_and_sensor_signature()
     test_docker_worker_body_serialization()
+    test_clock_sync_estimator()
+    test_docker_server_time_protocol()
     test_native_library_if_built()
     print("RESULT: PYTHON API & C ABI CHECK PASSED.")

@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import json
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
@@ -31,6 +32,31 @@ manager = ZedServiceManager(idle_timeout_sec=IDLE_TIMEOUT_SEC, fusion_config_pat
 def _check_token(token: Optional[str]) -> None:
     if API_TOKEN and not hmac.compare_digest(token or "", API_TOKEN):
         raise HTTPException(status_code=401, detail="Invalid or missing API token")
+
+
+def _extract_client_tx_ns(raw_value: Any) -> Optional[int]:
+    if isinstance(raw_value, int) and not isinstance(raw_value, bool):
+        return raw_value
+    return None
+
+
+def _make_time_payload(
+    msg_type: str,
+    server_rx_ns: int,
+    client_tx_ns: Optional[int] = None,
+    seq: Any = None,
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "type": msg_type,
+        "server_rx_ns": server_rx_ns,
+        "server_tx_ns": time.time_ns(),
+        "server_monotonic_ns": time.monotonic_ns(),
+    }
+    if client_tx_ns is not None:
+        payload["client_tx_ns"] = client_tx_ns
+    if seq is not None:
+        payload["seq"] = seq
+    return payload
 
 
 @asynccontextmanager
@@ -61,6 +87,16 @@ class WakeRequest(BaseModel):
 @app.get("/v1/health")
 async def health() -> Dict[str, Any]:
     return {"ok": True}
+
+
+@app.get("/v1/time")
+async def server_time(
+    client_tx_ns: Optional[int] = Query(default=None),
+    x_zed_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    rx_ns = time.time_ns()
+    _check_token(x_zed_token)
+    return _make_time_payload("time", rx_ns, client_tx_ns=client_tx_ns)
 
 
 @app.get("/v1/status")
@@ -148,7 +184,7 @@ async def snapshot(
     )
     manager.register_session(sess)
     try:
-        ok, meta, err = await asyncio.to_thread(manager.wait_until_running, 240.0)
+        ok, meta, err = await asyncio.to_thread(manager.wait_until_running, 240.0, sid)
         if not ok:
             raise HTTPException(status_code=503, detail=err or "Camera failed to start")
         kind, data = await asyncio.wait_for(sess.queue.get(), timeout=15.0)
@@ -182,15 +218,59 @@ async def stream_ws(ws: WebSocket) -> None:
     await ws.accept()
     sid = f"ws-{uuid.uuid4().hex[:10]}"
     sess: Optional[ClientSession] = None
-    sender_task: Optional[asyncio.Task] = None
+    send_lock = asyncio.Lock()
+
+    async def _send_text(text: str) -> None:
+        async with send_lock:
+            await ws.send_text(text)
+
+    async def _send_bytes(data: bytes) -> None:
+        async with send_lock:
+            await ws.send_bytes(data)
+
+    async def _close_ws(code: int) -> None:
+        async with send_lock:
+            await ws.close(code=code)
+
+    async def _handle_ping(cmd: Dict[str, Any], rx_ns: int) -> None:
+        client_tx_ns = _extract_client_tx_ns(cmd.get("client_tx_ns"))
+        seq = cmd.get("seq")
+        # Capture server_tx_ns inside send_lock so any socket send queueing is
+        # included in (server_tx_ns - server_rx_ns) and subtracted from RTT/offset.
+        async with send_lock:
+            payload = _make_time_payload("pong", rx_ns, client_tx_ns=client_tx_ns, seq=seq)
+            await ws.send_text(json.dumps(payload))
 
     try:
-        init_raw = await asyncio.wait_for(ws.receive_text(), timeout=15.0)
-        req = json.loads(init_raw)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 15.0
+        req: Optional[Dict[str, Any]] = None
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError()
+            raw_msg = await asyncio.wait_for(ws.receive_text(), timeout=remaining)
+            rx_ns = time.time_ns()
+            try:
+                obj = json.loads(raw_msg)
+            except json.JSONDecodeError:
+                await _send_text(json.dumps({"type": "error", "detail": "Invalid JSON message"}))
+                await _close_ws(code=4400)
+                return
+            if not isinstance(obj, dict):
+                await _send_text(json.dumps({"type": "error", "detail": "Expected JSON object"}))
+                await _close_ws(code=4400)
+                return
+            if obj.get("type") == "ping":
+                await _handle_ping(obj, rx_ns)
+                continue
+            req = obj
+            break
+
         mods = {str(m).lower() for m in req.get("modalities", ["body"])} & VALID_MODALITIES
         if not mods:
-            await ws.send_text(json.dumps({"type": "error", "detail": f"modalities must intersect {sorted(VALID_MODALITIES)}"}))
-            await ws.close(code=4400)
+            await _send_text(json.dumps({"type": "error", "detail": f"modalities must intersect {sorted(VALID_MODALITIES)}"}))
+            await _close_ws(code=4400)
             return
 
         sess = ClientSession(
@@ -212,50 +292,70 @@ async def stream_ws(ws: WebSocket) -> None:
             max_fps=max(0.5, min(100.0, float(req.get("max_fps", 30.0)))),
         )
         manager.register_session(sess)
-        await ws.send_text(json.dumps({"type": "starting", "session_id": sid, "modalities": sorted(mods)}))
+        await _send_text(json.dumps({"type": "starting", "session_id": sid, "modalities": sorted(mods)}))
 
-        ok, meta, err = await asyncio.to_thread(manager.wait_until_running, 240.0)
-        if not ok:
-            await ws.send_text(json.dumps({"type": "error", "detail": err or "Camera startup failed"}))
-            await ws.close(code=1011)
-            return
+        async def _receiver() -> None:
+            while True:
+                msg_text = await ws.receive_text()
+                rx_ns = time.time_ns()
+                try:
+                    cmd = json.loads(msg_text)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(cmd, dict):
+                    continue
+                if cmd.get("type") == "ping":
+                    await _handle_ping(cmd, rx_ns)
+                else:
+                    manager.update_session(sid, cmd)
 
-        await ws.send_text(
-            json.dumps(
-                {
-                    "type": "hello",
-                    "session_id": sid,
-                    "modalities": sorted(sess.modalities),
-                    "camera_meta": meta,
-                }
-            )
-        )
-
-        async def _sender() -> None:
+        async def _streamer() -> None:
             assert sess is not None
+            ok, meta, err = await asyncio.to_thread(manager.wait_until_running, 240.0, sid)
+            if not ok:
+                await _send_text(json.dumps({"type": "error", "detail": err or "Camera startup failed"}))
+                await _close_ws(code=1011)
+                return
+            await _send_text(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "session_id": sid,
+                        "modalities": sorted(sess.modalities),
+                        "camera_meta": meta,
+                    }
+                )
+            )
             while True:
                 kind, payload = await sess.queue.get()
                 if kind == "text":
-                    await ws.send_text(payload)
+                    await _send_text(payload)
                 else:
-                    await ws.send_bytes(payload)
+                    await _send_bytes(payload)
 
-        sender_task = asyncio.create_task(_sender())
-
-        while True:
-            msg_text = await ws.receive_text()
-            try:
-                cmd = json.loads(msg_text)
-            except json.JSONDecodeError:
-                continue
-            if cmd.get("type") == "ping":
-                await ws.send_text(json.dumps({"type": "pong"}))
-            else:
-                manager.update_session(sid, cmd)
-    except (WebSocketDisconnect, asyncio.TimeoutError):
+        recv_task = asyncio.create_task(_receiver())
+        stream_task = asyncio.create_task(_streamer())
+        try:
+            done, pending = await asyncio.wait(
+                {recv_task, stream_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                exc = task.exception()
+                if exc is not None and not isinstance(
+                    exc, (WebSocketDisconnect, asyncio.CancelledError, ConnectionError)
+                ):
+                    raise exc
+        finally:
+            for task in (recv_task, stream_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(recv_task, stream_task, return_exceptions=True)
+    except (WebSocketDisconnect, asyncio.TimeoutError, ConnectionError):
         pass
     finally:
-        if sender_task is not None:
-            sender_task.cancel()
         if sess is not None:
             manager.unregister_session(sid)

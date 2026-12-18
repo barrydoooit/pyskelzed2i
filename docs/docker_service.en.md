@@ -113,7 +113,23 @@ Lightweight liveness probe (no auth required, does not wake the camera).
 {"ok": true}
 ```
 
-### 4.2 `GET /v1/status`
+### 4.2 `GET /v1/time`
+
+Lightweight 4-timestamp clock probe for client-driven timestamp alignment (does **not** wake a sleeping camera; requires `X-Zed-Token` when `ZED_API_TOKEN` is set). Uses the exact same host `CLOCK_REALTIME` Unix epoch nanosecond clock as every frame timestamp (`exposure_end_timestamp_ns`, `image_timestamp_ns`, etc.).
+
+Optional query parameter: `client_tx_ns` (integer client send timestamp in nanoseconds, echoed back verbatim).
+
+```json
+{
+  "type": "time",
+  "client_tx_ns": 1797600000123456789,
+  "server_rx_ns": 1797600000125100000,
+  "server_tx_ns": 1797600000125120000,
+  "server_monotonic_ns": 84512345678901
+}
+```
+
+### 4.3 `GET /v1/status`
 
 Returns daemon lifecycle state, active sessions, current pipeline profile, GPU telemetry (`nvidia-smi`), and Stereolabs USB power status (`sysfs`) without waking a sleeping camera.
 
@@ -162,7 +178,7 @@ Example response while idle:
 }
 ```
 
-### 4.3 `GET /v1/devices`
+### 4.4 `GET /v1/devices`
 
 Enumerates attached ZED cameras inside an isolated one-shot child process (so the control plane still keeps 0 MiB GPU VRAM).
 
@@ -181,7 +197,7 @@ Enumerates attached ZED cameras inside an isolated one-shot child process (so th
 }
 ```
 
-### 4.4 `POST /v1/wake`
+### 4.5 `POST /v1/wake`
 
 Manually pre-warms the camera with a specified profile (remains awake until `POST /v1/sleep` or until a WebSocket session connects and later disconnects).
 
@@ -204,13 +220,13 @@ Request body (all fields optional):
 
 Response (`200 OK`): `{"status": "running", "camera_meta": {...}}`.
 
-### 4.5 `POST /v1/sleep`
+### 4.6 `POST /v1/sleep`
 
 Clears any manual wake request. If zero streaming sessions are connected, triggers immediate shutdown of the worker process without waiting for `ZED_IDLE_TIMEOUT_SEC`.
 
 Response: `{"active_sessions": 0, "sleep_requested": true}`.
 
-### 4.6 `GET /v1/snapshot`
+### 4.7 `GET /v1/snapshot`
 
 On-demand single-frame capture (registers a temporary session, wakes the camera if sleeping, returns one frame, and unregisters so the camera sleeps again after cooldown).
 
@@ -284,9 +300,34 @@ Immediately after opening the WebSocket (within 15 seconds), the client MUST sen
    ```
 2. **`hello`** (text JSON): Sent once the camera is streaming. Includes `camera_meta` (serials, resolution `[W, H]`, `body_format`, `joint_names`, `bone_connections`, `color_intrinsics`, `baseline_m`, and `camera_poses` in fusion mode).
 3. **`error`** (text JSON): Sent if subscription validation or camera startup fails, followed by WebSocket close.
-4. **Mid-stream control**: While connected, the client may send `{"type": "ping"}` (server replies `{"type": "pong"}`) or send any subset of subscription fields (e.g. `{"modalities": ["body"], "max_fps": 15}`) to update its subscription dynamically without reconnecting.
+4. **Mid-stream control & `ping`/`pong` clock probes**: The client may send `{"type": "ping", "client_tx_ns": <int>, "seq": <any>}` at **any** phase — before sending the subscription JSON (without waking the camera), during `starting` while the camera warms up, or at any time during active streaming. The server replies immediately with:
+   ```json
+   {
+     "type": "pong",
+     "client_tx_ns": 1797600000123456789,
+     "seq": 1,
+     "server_rx_ns": 1797600000125100000,
+     "server_tx_ns": 1797600000125140000,
+     "server_monotonic_ns": 84512345678901
+   }
+   ```
+   (`client_tx_ns` and `seq` are optional; plain `{"type": "ping"}` remains supported.) The client may also send any subset of subscription fields (e.g. `{"modalities": ["body"], "max_fps": 15}`) after subscribing to update its subscription dynamically without reconnecting.
 
-### 5.3 Frame Wire Format (Text vs Binary)
+### 5.3 Client-Driven Clock Synchronization
+
+The service never mutates raw frame timestamps (`exposure_end_timestamp_ns`, `image_timestamp_ns`, `skeleton_timestamp_ns`, `imu_timestamp_ns`, `host_receive_timestamp_ns`) and never pushes unsolicited offsets. All frame timestamps stay in the server's authentic `CLOCK_REALTIME` Unix epoch nanosecond domain, while each client decides when to probe (`GET /v1/time` or WebSocket `ping`) and how to convert timestamps locally:
+
+1. Client records `t1` (`client_tx_ns`, using either `time.time_ns()` for client wall clock or `time.monotonic_ns()` for client monotonic clock) and sends `ping` (or `GET /v1/time?client_tx_ns=<t1>`).
+2. Server records `t2 = server_rx_ns` immediately on receipt and `t3 = server_tx_ns` immediately before writing the response (inside the WebSocket send lock so any frame flush queueing is accounted for in `t3 - t2`).
+3. Client records `t4` immediately upon receiving `pong` (or the HTTP response) and computes:
+   ```text
+   rtt_ns       = (t4 - t1) - (t3 - t2)
+   offset_ns    = ((t2 - t1) + (t3 - t4)) // 2    # server_clock - client_clock
+   client_ts_ns = server_ts_ns - offset_ns        # error bound <= rtt_ns / 2 (symmetric path)
+   ```
+4. For sub-millisecond accuracy on LAN/VPN links, send a short burst of 8–16 probes and take the integer median of the 3 lowest-RTT samples (rejecting asymmetric network jitter spikes). Use `ClockSync` and `sync_clock_http` in `docker/app/client_example.py` as a zero-dependency reference implementation; check `server_monotonic_ns` delta against `server_rx_ns` delta if you want to detect server wall-clock steps on long-running sessions.
+
+### 5.4 Frame Wire Format (Text vs Binary)
 
 - **Metadata-only clients** (`modalities` contains only `body` and/or `imu`, no `color` and no `depth`):
   Each frame arrives as a **WebSocket Text message** containing a single UTF-8 JSON object (`header`).
@@ -302,7 +343,7 @@ Immediately after opening the WebSocket (within 15 seconds), the client MUST sen
 
 `color_len` and `depth_len` are integer fields inside the JSON header (`0` if that modality was not requested by this client).
 
-### 5.4 Frame Header JSON Schema
+### 5.5 Frame Header JSON Schema
 
 ```json
 {
@@ -365,8 +406,14 @@ python docker/app/client_example.py \
   --host 127.0.0.1 --port 8765 \
   --modalities body,color,imu \
   --mode fusion --origin-mode world \
-  --resolution hd720 --fps 30 --frames 60
+  --resolution hd720 --fps 30 --frames 60 \
+  --clock-sync-samples 8 --clock-sync-interval 0
 ```
+
+- `--clock-sync-samples N` (default `8`): Runs a quiet pre-subscription `ping`/`pong` burst and prints both raw `exp_end_ns` and converted `client_exp_end_ns` (`0` disables clock sync).
+- `--clock-sync-interval SEC` (default `0`): Optionally triggers periodic mid-stream refresh bursts every `SEC` seconds.
+- `--clock-sync-clock wall|monotonic` (default `wall`): Chooses whether `client_exp_end_ns` aligns to client Unix wall time (`time.time_ns`) or monotonic time (`time.monotonic_ns`).
+- Standalone Python scripts can also import `ClockSync` and `sync_clock_http` directly from `docker/app/client_example.py` (standard library only).
 
 ### 6.2 Custom Python Client (Decoding RGB + Depth + 3D Skeletons)
 

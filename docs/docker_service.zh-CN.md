@@ -106,6 +106,7 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 基础地址：`http://<主机>:<端口>`（默认端口 `8765`）。
 
 - **`GET /v1/health`**：存活探针（免 Token，不唤醒相机），返回 `{"ok": true}`。
+- **`GET /v1/time`**：轻量级四时间戳对时端点（**不**唤醒休眠中的相机；若启用 `ZED_API_TOKEN` 需携带 `X-Zed-Token`）。支持可选查询参数 `client_tx_ns`，返回与每帧时间完全同源的宿主 `CLOCK_REALTIME` 纳秒 `server_rx_ns`、`server_tx_ns` 及 `server_monotonic_ns`。
 - **`GET /v1/status`**：返回生命周期状态（`sleeping` / `starting` / `running` / `cooldown` / `error`）、活跃会话、当前管线配置、GPU 遥测（`nvidia-smi`）与 USB 电源状态（`sysfs`），不会唤醒休眠中的相机。
 - **`GET /v1/devices`**：在独立短生命周期子进程中枚举已连接的 ZED 相机（不让主进程占用显存）。
 - **`POST /v1/wake`**：按 JSON 参数手动预热并唤醒相机（保持运行直至调用 `/v1/sleep` 或流式客户端连接后断开）。
@@ -145,9 +146,21 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 - `modalities`：非空列表，取值自 `{"color", "depth", "body", "imu"}`。
 - `mode`：`"single"` 或 `"fusion"`；`origin_mode`：`"primary"` 或 `"world"`（多机融合有效）。
 - `color_encoding`：`"jpeg"` 或 `"raw_bgrx"`；`depth_encoding`：`"png16"`（无损 16 位毫米深度 PNG）或 `"raw_u16"`（未压缩 `H x W uint16` 毫米深度，CPU 开销更低）。
-- 服务端依次返回 `{"type": "starting", ...}` 与 `{"type": "hello", "camera_meta": {...}}` 后开始推流；流式过程中可随时发送 `{"type": "ping"}` 或部分订阅字段（如 `{"modalities": ["body"], "max_fps": 15}`）热更新订阅。
+- 服务端依次返回 `{"type": "starting", ...}` 与 `{"type": "hello", "camera_meta": {...}}` 后开始推流；在**任意阶段**（发送订阅前、等待 `starting` 启动期间或流式过程中）均可随时发送 `{"type": "ping", "client_tx_ns": <int>, "seq": <any>}` 获取带 `server_rx_ns` / `server_tx_ns` / `server_monotonic_ns` 的 `pong` 对时响应（订阅前发送不会唤醒相机），订阅后亦可发送部分字段（如 `{"modalities": ["body"], "max_fps": 15}`）热更新订阅。
 
-### 5.2 帧封包格式（文本帧 vs 二进制帧）
+### 5.2 客户端主导的时钟同步
+
+服务端始终保留原始逐帧时间戳（不改写、不主动推送偏移量），由客户端自行决定何时通过 `GET /v1/time` 或 WebSocket `ping` 探测并按四时间戳公式换算为本地时钟（兼容 `time.time_ns()` 与 `time.monotonic_ns()`）：
+
+```text
+rtt_ns       = (t4 - t1) - (t3 - t2)
+offset_ns    = ((t2 - t1) + (t3 - t4)) // 2    # 服务端时钟 - 客户端时钟
+client_ts_ns = server_ts_ns - offset_ns        # 对称路径误差上界 <= rtt_ns / 2
+```
+
+推荐连续探测 8–16 次并取 RTT 最小的 3 笔偏移量的整数中位数。`docker/app/client_example.py` 已内置零外部依赖的 `ClockSync` 与 `sync_clock_http` 参考实现，并支持 `--clock-sync-samples`、`--clock-sync-interval` 与 `--clock-sync-clock` 参数。
+
+### 5.3 帧封包格式（文本帧 vs 二进制帧）
 
 - **仅订阅 `body` 与／或 `imu`**：每帧以 **WebSocket Text** 发送单个 UTF-8 JSON 对象。
 - **包含 `color` 与／或 `depth`**：每帧以 **WebSocket Binary** 打包发送：
@@ -173,7 +186,8 @@ python docker/app/client_example.py \
   --host 127.0.0.1 --port 8765 \
   --modalities body,color,imu \
   --mode fusion --origin-mode world \
-  --resolution hd720 --fps 30 --frames 60
+  --resolution hd720 --fps 30 --frames 60 \
+  --clock-sync-samples 8 --clock-sync-interval 0
 ```
 
 自定义 Python 异步接收与解码示例可参考英文版或繁体中文版第 6.2 节（代码完全通用）。
