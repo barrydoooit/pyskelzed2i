@@ -86,4 +86,4 @@ ENV PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY docker/app /app/app
 
-CMD ["sh", "-c", "exec uvicorn app.server:app --host ${ZED_BIND_HOST:-0.0.0.0} --port ${ZED_PORT:-8765} --ws-ping-interval 20 --ws-ping-timeout 20"]
+CMD ["sh", "-c", "exec uvicorn app.server:app --host ${ZED_BIND_HOST:-0.0.0.0} --port ${ZED_PORT:-8765} --ws-ping-interval 20 --ws-ping-timeout 20 --ws-per-message-deflate false"]

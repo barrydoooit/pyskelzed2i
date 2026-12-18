@@ -380,9 +380,9 @@ import websockets
 
 
 async def consume(host: str = "127.0.0.1", port: int = 8765, token: str = "") -> None:
-    qs = f"?token={token}" if token else ""
-    url = f"ws://{host}:{port}/v1/stream{qs}"
-    async with websockets.connect(url, max_size=32 * 1024 * 1024) as ws:
+    url = f"ws://{host}:{port}/v1/stream"
+    headers = {"X-Zed-Token": token} if token else None
+    async with websockets.connect(url, max_size=32 * 1024 * 1024, compression=None, additional_headers=headers) as ws:
         await ws.send(json.dumps({
             "client_id": "custom-consumer",
             "modalities": ["body", "color", "depth"],

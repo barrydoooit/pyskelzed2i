@@ -249,6 +249,17 @@ class ZedServiceManager:
             rotate_180=rotate_180,
         )
 
+    def _reconcile_state_locked(self) -> None:
+        desired = self._compute_desired_profile_locked()
+        if desired is None:
+            return
+        worker_alive = self._worker_proc is not None and self._worker_proc.is_alive()
+        if worker_alive and self._active_meta is not None and desired == self._active_profile:
+            self._state = "running"
+        elif desired != self._active_profile:
+            self._state = "starting"
+            self._last_error = None
+
     def register_session(self, session: ClientSession) -> None:
         with self._lock:
             self._sessions[session.session_id] = session
@@ -256,6 +267,7 @@ class ZedServiceManager:
             self._cooldown_deadline_mono = None
             self._last_active_mono = time.monotonic()
             self._sync_demand_locked()
+            self._reconcile_state_locked()
             self._reconcile_cond.notify_all()
 
     def update_session(self, session_id: str, params: Dict[str, Any]) -> None:
@@ -305,6 +317,7 @@ class ZedServiceManager:
         with self._lock:
             self._manual_wake_profile = profile
             self._cooldown_deadline_mono = None
+            self._reconcile_state_locked()
             self._reconcile_cond.notify_all()
 
     def manual_sleep(self) -> Dict[str, Any]:
@@ -320,7 +333,12 @@ class ZedServiceManager:
         deadline = time.monotonic() + timeout_sec
         with self._lock:
             while time.monotonic() < deadline and not self._shutdown:
-                if self._state == "running" and self._active_meta is not None:
+                desired = self._compute_desired_profile_locked()
+                if (
+                    self._state == "running"
+                    and self._active_meta is not None
+                    and (desired is None or self._active_profile == desired)
+                ):
                     return True, dict(self._active_meta), None
                 if self._state == "error" and self._last_error is not None:
                     return False, None, self._last_error
@@ -515,6 +533,9 @@ class ZedServiceManager:
                             self._state = "starting"
                             self._last_error = None
                         else:
+                            if self._state != "running" and self._active_meta is not None:
+                                self._state = "running"
+                                self._reconcile_cond.notify_all()
                             self._reconcile_cond.wait(timeout=0.5)
                             continue
 

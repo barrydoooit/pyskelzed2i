@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import struct
 import time
@@ -13,8 +14,16 @@ import websockets
 
 
 async def run_client(args: argparse.Namespace) -> None:
-    qs = f"?token={args.token}" if args.token else ""
-    url = f"ws://{args.host}:{args.port}/v1/stream{qs}"
+    url = f"ws://{args.host}:{args.port}/v1/stream"
+    connect_kwargs: dict = {"max_size": 32 * 1024 * 1024, "compression": None}
+    if args.token:
+        sig = inspect.signature(websockets.connect).parameters
+        if "additional_headers" in sig:
+            connect_kwargs["additional_headers"] = {"X-Zed-Token": args.token}
+        elif "extra_headers" in sig:
+            connect_kwargs["extra_headers"] = {"X-Zed-Token": args.token}
+        else:
+            url = f"{url}?token={args.token}"
     modalities = [m.strip() for m in args.modalities.split(",") if m.strip()]
     req = {
         "client_id": args.client_id,
@@ -33,7 +42,7 @@ async def run_client(args: argparse.Namespace) -> None:
         "max_fps": args.max_fps,
     }
     print(f"Connecting to {url} requesting modalities={modalities} ...")
-    async with websockets.connect(url, max_size=32 * 1024 * 1024) as ws:
+    async with websockets.connect(url, **connect_kwargs) as ws:
         await ws.send(json.dumps(req))
         t0 = None
         count = 0
