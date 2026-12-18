@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(zedskel2_sdk VERSION 1.0.1 LANGUAGES C CXX)
+project(zedskel2_sdk VERSION 1.0.2 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 
@@ -91,6 +91,20 @@ else()
         BUILD_RPATH "${SDK_RPATH}"
         INSTALL_RPATH "${CMAKE_INSTALL_FULL_LIBDIR};${SDK_RPATH}"
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/lib"
+    )
+
+    # Lightweight LD_PRELOAD guard for the Stereolabs ZED SDK 5.x ReSynchronizedQueue
+    # stack-local-mutex lost-wakeup bug in INTRA_PROCESS multi-camera Fusion.
+    add_library(zedskel2_cond_fix SHARED
+        src/zedskel2_cond_fix.c
+    )
+    target_compile_options(zedskel2_cond_fix PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(zedskel2_cond_fix PRIVATE ${CMAKE_DL_LIBS})
+    set_target_properties(zedskel2_cond_fix PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/lib"
+    )
+    install(TARGETS zedskel2_cond_fix
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     )
 endif()
 

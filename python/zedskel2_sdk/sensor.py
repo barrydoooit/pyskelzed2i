@@ -783,6 +783,7 @@ class BodyData:
     joint_color_uv: np.ndarray           # (J, 2) float32 pixel (u, v) on rectified Color
     joint_confidences: np.ndarray        # (J,) float32 [0..100]
     joint_tracking_states: np.ndarray    # (J,) uint32 (0=NotTracked, 1=Inferred, 2=Tracked)
+    is_tracked: bool = True
 
 
 def _intrinsics_from_c(src: _CZs2CameraIntrinsics) -> CameraIntrinsics:
@@ -928,6 +929,7 @@ class FrameGuard:
                     joint_color_uv=np.array(raw_joints["color_uv"], dtype=np.float32, copy=True),
                     joint_confidences=np.array(raw_joints["confidence"], dtype=np.float32, copy=True),
                     joint_tracking_states=np.array(raw_joints["tracking_state"], dtype=np.uint32, copy=True),
+                    is_tracked=bool(cb.is_tracked),
                 )
             )
 

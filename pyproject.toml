@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyzedskel2"
-version = "1.0.1"
+version = "1.0.2"
 description = "Zero-copy Windows and Linux C/C++17 and Python SDK wrapper for Stereolabs ZED 2i multi-modal streaming (RGB, Depth, and official 3D body tracking)"
 readme = "README.md"
 license = "Apache-2.0"

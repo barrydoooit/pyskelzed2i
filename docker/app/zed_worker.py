@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import time
+import traceback
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -19,11 +20,11 @@ def _serialize_bodies(bodies: List[Any], np_mod: Any) -> List[Dict[str, Any]]:
         out.append(
             {
                 "tracking_id": int(b.tracking_id),
-                "is_tracked": bool(b.is_tracked),
+                "is_tracked": bool(getattr(b, "is_tracked", True)),
                 "confidence": round(float(b.confidence), 2),
                 "action_state": int(b.action_state),
-                "root_pos": [round(float(x), 4) for x in b.root_pos],
-                "root_vel": [round(float(x), 4) for x in b.root_vel],
+                "root_pos": [round(float(x), 4) for x in b.root_position],
+                "root_vel": [round(float(x), 4) for x in b.root_velocity],
                 "global_root_orientation": [round(float(x), 5) for x in b.global_root_orientation],
                 "bbox_2d": [round(float(x), 1) for x in b.bbox_2d],
                 "joint_positions": np_mod.round(b.joint_positions, 4).tolist(),
@@ -307,9 +308,15 @@ def camera_worker_main(
                     break
 
     except Exception as exc:
+        traceback.print_exc()
         if ready_conn is not None:
             try:
                 ready_conn.send(("error", str(exc)))
+            except Exception:
+                pass
+        else:
+            try:
+                frame_conn.send(("capture_error", f"{type(exc).__name__}: {exc}"))
             except Exception:
                 pass
     finally:

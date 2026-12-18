@@ -358,7 +358,7 @@ asyncio.run(consume())
 
 1. 將多台 ZED 相機接於直連 USB 3.0 根連接埠（若主機板具備獨立控制器則優先分流），並在 `docker/docker-compose.yml` 的 `devices:` 下取消註解或補上對應節點（例如 `/dev/video2:/dev/video2`、`/dev/video3:/dev/video3`）。
 2. 將 ZED360 標定完成的外參檔案（同機多相機使用 `INTRA PROCESS` 模式）放至 `docker/config/zed360_config.json`。
-3. 執行 `docker compose up -d` 重新掛載設定，客戶端訂閱時指定 `"mode": "fusion"`（可選 `"origin_mode": "primary"` 或 `"world"`）即可啟用官方融合骨架。本機多相機 `INTRA_PROCESS` 融合採用生產者-消費者採集柵欄節拍，每個同步影格週期僅觸發一次 `sl::Fusion::process()`，可穩定維持滿幀 30 FPS 與低延遲。
+3. 執行 `docker compose up -d` 重新掛載設定，客戶端訂閱時指定 `"mode": "fusion"`（可選 `"origin_mode": "primary"` 或 `"world"`）即可啟用官方融合骨架。本機多相機 `INTRA_PROCESS` 融合採用生產者-消費者採集柵欄節拍，並於 Linux 容器內自動透過 `LD_PRELOAD` 載入 `libzedskel2_cond_fix.so` 以消除 ZED SDK 5.x `ReSynchronizedQueue` 的 lost-wakeup 100 ms 停頓，可穩定維持滿幀 30 FPS 與平滑幀間隔。
 
 ---
 

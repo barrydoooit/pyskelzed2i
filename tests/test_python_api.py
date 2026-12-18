@@ -184,6 +184,9 @@ def test_frame_guard_and_sensor_signature() -> None:
         assert len(fg.bodies) == 1
         b0 = fg.bodies[0]
         assert b0.tracking_id == 42
+        assert b0.is_tracked is True
+        assert b0.root_position.shape == (3,)
+        assert b0.root_velocity.shape == (3,)
         assert b0.joint_positions.shape == (38, 3)
         assert b0.joint_orientations.shape == (38, 4)
         assert b0.joint_confidences.shape == (38,)
@@ -320,10 +323,61 @@ def test_native_library_if_built() -> None:
             assert actual == expected, f"fmt={fmt} idx={idx}: {actual} != {expected}"
 
 
+def test_docker_worker_body_serialization() -> None:
+    import importlib.util
+
+    worker_path = Path(__file__).resolve().parents[1] / "docker" / "app" / "zed_worker.py"
+    spec = importlib.util.spec_from_file_location("_test_zed_worker", worker_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    view = _CZs2FrameView()
+    view.body_format = zs2.ZS2_BODY_FORMAT_38
+    view.body_count = 1
+    view.bodies[0].tracking_id = 17
+    view.bodies[0].is_tracked = 1
+    view.bodies[0].slot_index = 0
+    view.bodies[0].joint_count = 38
+    view.bodies[0].confidence = 87.654
+    view.bodies[0].action_state = zs2.ZS2_ACTION_MOVING
+    view.bodies[0].root_pos[0] = 1.23456
+    view.bodies[0].root_pos[1] = 0.5
+    view.bodies[0].root_pos[2] = 2.75
+    view.bodies[0].root_vel[0] = -0.12345
+    view.bodies[0].root_vel[1] = 0.0
+    view.bodies[0].root_vel[2] = 0.45
+    view.bodies[0].global_root_orientation[3] = 1.0
+    view.bodies[0].bbox_2d[0] = 100.25
+    view.bodies[0].bbox_2d[1] = 50.5
+    view.bodies[0].bbox_2d[2] = 300.75
+    view.bodies[0].bbox_2d[3] = 500.0
+    view.bodies[0].joints[0].pos[0] = 1.23456
+    view.bodies[0].joints[0].pos[1] = 0.5
+    view.bodies[0].joints[0].pos[2] = 2.75
+    view.bodies[0].joints[0].confidence = 92.34
+    view.bodies[0].joints[0].tracking_state = zs2.TrackingState.TRACKED
+
+    fg = FrameGuard(None, None, view)
+    with fg:
+        serialized = mod._serialize_bodies(fg.bodies, np)
+        assert len(serialized) == 1
+        item = serialized[0]
+        assert item["tracking_id"] == 17
+        assert item["is_tracked"] is True
+        assert item["action_state"] == int(zs2.ZS2_ACTION_MOVING)
+        assert item["root_pos"] == [1.2346, 0.5, 2.75]
+        assert item["root_vel"] == [-0.1235, 0.0, 0.45]
+        assert len(item["joint_positions"]) == 38
+        assert len(item["joint_tracking_states"]) == 38
+        assert item["joint_tracking_states"][0] == int(zs2.TrackingState.TRACKED)
+
+
 if __name__ == "__main__":
     test_public_exports_and_topologies()
     test_c_struct_abi_layout()
     test_frame_guard_and_sensor_signature()
     test_fusion_frame_guard_and_sensor_signature()
+    test_docker_worker_body_serialization()
     test_native_library_if_built()
     print("RESULT: PYTHON API & C ABI CHECK PASSED.")

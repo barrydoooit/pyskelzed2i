@@ -182,7 +182,7 @@ python docker/app/client_example.py \
 
 ## 7. 多相机融合与运维要点
 
-- **多相机融合**：将多台 ZED 相机接在直连 USB 3.0 根端口（有独立控制器时优先分流），在 `docker/docker-compose.yml` 的 `devices:` 中取消注释或补充 `/dev/video2`、`/dev/video3` 等节点，并将 ZED360 标定文件（同机多相机使用 `INTRA PROCESS`）保存为 `docker/config/zed360_config.json`，客户端请求 `"mode": "fusion"`（可选 `"origin_mode": "primary"` 或 `"world"`）即可；本机多相机融合采用生产者-消费者采集栅栏节拍，可稳定维持满帧 30 FPS。
+- **多相机融合**：将多台 ZED 相机接在直连 USB 3.0 根端口（有独立控制器时优先分流），在 `docker/docker-compose.yml` 的 `devices:` 中取消注释或补充 `/dev/video2`、`/dev/video3` 等节点，并将 ZED360 标定文件（同机多相机使用 `INTRA PROCESS`）保存为 `docker/config/zed360_config.json`，客户端请求 `"mode": "fusion"`（可选 `"origin_mode": "primary"` 或 `"world"`）即可；本机多相机融合采用生产者-消费者采集栅栏节拍，并在 Linux 容器内自动通过 `LD_PRELOAD` 加载 `libzedskel2_cond_fix.so` 以消除 ZED SDK 5.x `ReSynchronizedQueue` 的 lost-wakeup 100 ms 停顿，稳定维持满帧 30 FPS。
 - **日志与隔离检查**：`cd docker && docker compose logs -f`；执行 `docker exec pyzedskel2-service nvidia-smi -L` 可确认容器仅能访问 `ZED_GPU_ID` 指定的单张 GPU。
 - **不挂载 `/dev/hidraw0` 的原因**：Linux 下官方 ZED SDK 通过 `libusb`（`/dev/bus/usb`）直接读取 IMU 并会卸载内核 `usbhid` 驱动，导致 `/dev/hidraw0` 节点消失；挂载 `/dev/bus/usb` 与 `c 189:* rmw` 即可稳定读取 IMU。
 - **深度流 CPU 优化**：高速局域网下将 `"depth_encoding"` 设为 `"raw_u16"` 可省去 16 位 PNG 压缩开销，获得更稳定的 30 FPS。

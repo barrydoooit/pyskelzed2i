@@ -72,6 +72,7 @@ RUN pip install --no-cache-dir --upgrade pip \
         "websockets>=13"
 
 COPY --from=builder /src/pyzedskel2/lib/libzedskel2_sdk.so* /opt/pyzedskel2/lib/
+COPY --from=builder /src/pyzedskel2/lib/libzedskel2_cond_fix.so* /opt/pyzedskel2/lib/
 COPY --from=builder /src/pyzedskel2/bin/test_abi_layout /opt/pyzedskel2/bin/test_abi_layout
 COPY --from=builder /opt/video-stubs/libnvcuvid.so.1 /opt/pyzedskel2/video-stubs/libnvcuvid.so.1
 COPY --from=builder /opt/video-stubs/libnvidia-encode.so.1 /opt/pyzedskel2/video-stubs/libnvidia-encode.so.1
@@ -80,6 +81,7 @@ COPY --from=builder /src/pyzedskel2/pyproject.toml /src/pyzedskel2/LICENSE /src/
 RUN pip install --no-cache-dir --no-deps /opt/pyzedskel2
 
 ENV ZEDSKEL2_SDK_LIB=/opt/pyzedskel2/lib/libzedskel2_sdk.so
+ENV LD_PRELOAD=/opt/pyzedskel2/lib/libzedskel2_cond_fix.so
 ENV LD_LIBRARY_PATH="/opt/pyzedskel2/lib:/usr/local/zed/lib:/usr/local/cuda/lib64:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/opt/pyzedskel2/video-stubs"
 ENV PYTHONUNBUFFERED=1
 

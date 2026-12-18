@@ -42,7 +42,7 @@ async def lifespan(_app: FastAPI):
         manager.shutdown()
 
 
-app = FastAPI(title="pyzedskel2 On-Demand ZED Service", version="1.0.1", lifespan=lifespan)
+app = FastAPI(title="pyzedskel2 On-Demand ZED Service", version="1.0.2", lifespan=lifespan)
 
 
 class WakeRequest(BaseModel):

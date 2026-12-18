@@ -443,7 +443,7 @@ asyncio.run(consume())
 
 1. Attach additional ZED cameras via direct USB 3.0 root ports (or separate xHCI controllers when available) and uncomment/add their V4L2 device nodes (e.g. `/dev/video2:/dev/video2`, `/dev/video3:/dev/video3`) under `devices:` in `docker/docker-compose.yml`.
 2. Export a calibrated ZED360 JSON configuration file (using `INTRA PROCESS` communication for cameras on the same host) and save it as `docker/config/zed360_config.json`.
-3. Recreate the container (`docker compose up -d`), then connect clients with `"mode": "fusion"` (and `"origin_mode": "primary"` or `"world"`). Local multi-camera `INTRA_PROCESS` fusion uses producer-consumer grab barrier pacing so `sl::Fusion::process()` executes strictly once per synchronized frame cycle at full camera frame rate (30 FPS).
+3. Recreate the container (`docker compose up -d`), then connect clients with `"mode": "fusion"` (and `"origin_mode": "primary"` or `"world"`). Local multi-camera `INTRA_PROCESS` fusion uses producer-consumer grab barrier pacing plus the bundled Linux `libzedskel2_cond_fix.so` (`LD_PRELOAD`) guard against the ZED SDK 5.x `ReSynchronizedQueue` lost-wakeup stall, maintaining steady 30 FPS without periodic 100 ms frame-gap spikes.
 
 ---
 

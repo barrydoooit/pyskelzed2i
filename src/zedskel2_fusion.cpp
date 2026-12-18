@@ -785,10 +785,14 @@ struct Zs2FusionDevice {
             }
         }
         /* When every subscribed camera runs locally in INTRA_PROCESS shared memory,
-         * pace sl::Fusion::process() strictly once per producer-consumer grab barrier
-         * instead of 1 kHz polling, preventing internal SDK synchronizer lock stalls. */
+         * pace sl::Fusion::process() strictly once per all-camera grab barrier
+         * instead of 1 kHz polling. Calling process() when only a subset of local
+         * cameras has grabbed causes ReSynchronizedQueue::pop() to block for its
+         * full 100 ms timeout because INTRA_PROCESS ingestion runs synchronously
+         * inside process(). Wait generously across transient 66 ms USB grabs and
+         * only fall back to process() after a multi-frame disconnect timeout. */
         const bool pace_on_all_local = (!local_indices.empty() && local_indices.size() == nodes.size());
-        const int pace_timeout_ms = std::max(30, std::min(150, (cfg.fps > 0) ? (1600 / cfg.fps) : 60));
+        const int pace_timeout_ms = std::max(150, std::min(500, (cfg.fps > 0) ? (6000 / cfg.fps) : 200));
 
         if (pace_on_all_local) {
             const double t_prime = now_monotonic_sec();
@@ -797,7 +801,7 @@ struct Zs2FusionDevice {
                 const bool ready = cv_grab.wait_for(glk, std::chrono::milliseconds(20), [&]() {
                     if (stop_requested.load(std::memory_order_acquire)) return true;
                     for (size_t idx : local_indices) {
-                        if (nodes[idx]->grab_count.load(std::memory_order_acquire) < 3ULL) {
+                        if (nodes[idx]->grab_count.load(std::memory_order_acquire) < 4ULL) {
                             return false;
                         }
                     }
@@ -815,21 +819,40 @@ struct Zs2FusionDevice {
             }
         }
 
+        double last_all_grab_mono = now_monotonic_sec();
         while (!stop_requested.load(std::memory_order_acquire)) {
             if (pace_on_all_local) {
-                std::unique_lock<std::mutex> glk(grab_mtx);
-                cv_grab.wait_for(glk, std::chrono::milliseconds(pace_timeout_ms), [&]() {
-                    if (stop_requested.load(std::memory_order_acquire)) return true;
-                    for (size_t idx : local_indices) {
-                        if (nodes[idx]->grab_count.load(std::memory_order_acquire) <= last_grabs[idx]) {
-                            return false;
+                bool all_ready = false;
+                {
+                    std::unique_lock<std::mutex> glk(grab_mtx);
+                    all_ready = cv_grab.wait_for(glk, std::chrono::milliseconds(pace_timeout_ms), [&]() {
+                        if (stop_requested.load(std::memory_order_acquire)) return true;
+                        for (size_t idx : local_indices) {
+                            if (nodes[idx]->grab_count.load(std::memory_order_acquire) <= last_grabs[idx]) {
+                                return false;
+                            }
                         }
+                        return true;
+                    });
+                    if (stop_requested.load(std::memory_order_acquire)) break;
+                    if (all_ready) {
+                        for (size_t idx : local_indices) {
+                            last_grabs[idx] = nodes[idx]->grab_count.load(std::memory_order_acquire);
+                        }
+                        last_all_grab_mono = now_monotonic_sec();
                     }
-                    return true;
-                });
-                if (stop_requested.load(std::memory_order_acquire)) break;
-                for (size_t idx : local_indices) {
-                    last_grabs[idx] = nodes[idx]->grab_count.load(std::memory_order_acquire);
+                }
+                if (!all_ready) {
+                    /* Avoid invoking fusion.process() with only half the cameras ready during
+                     * a transient USB hiccup; only fall through if a camera appears disconnected
+                     * (>500 ms stalled) so sl::Fusion's data_source_timeout can recover. */
+                    if ((now_monotonic_sec() - last_all_grab_mono) < 0.5) {
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> glk(grab_mtx);
+                    for (size_t idx : local_indices) {
+                        last_grabs[idx] = nodes[idx]->grab_count.load(std::memory_order_acquire);
+                    }
                 }
             }
 
