@@ -137,7 +137,7 @@ def camera_worker_main(
         if need_depth:
             flags |= int(pzs2.StreamFlags.DEPTH)
         if need_body:
-            flags |= int(pzs2.StreamFlags.BODY) | int(pzs2.StreamFlags.DEPTH)
+            flags |= int(pzs2.StreamFlags.BODY)
 
         res_enum = res_map.get(profile_dict["resolution"], pzs2.Resolution.HD720)
         dm_enum = depth_map.get(profile_dict["depth_mode"], pzs2.DepthMode.NONE)

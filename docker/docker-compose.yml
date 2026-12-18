@@ -39,6 +39,9 @@ services:
     devices:
       - /dev/video0:/dev/video0
       - /dev/video1:/dev/video1
+      # Uncomment for 2+ ZED cameras (multi-camera sl::Fusion); see docs/docker_service.*.md:
+      # - /dev/video2:/dev/video2
+      # - /dev/video3:/dev/video3
     device_cgroup_rules:
       - "c 81:* rmw"
       - "c 189:* rmw"

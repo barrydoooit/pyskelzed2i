@@ -42,7 +42,7 @@ async def lifespan(_app: FastAPI):
         manager.shutdown()
 
 
-app = FastAPI(title="pyzedskel2 On-Demand ZED Service", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="pyzedskel2 On-Demand ZED Service", version="1.0.1", lifespan=lifespan)
 
 
 class WakeRequest(BaseModel):
@@ -114,6 +114,9 @@ async def sleep(x_zed_token: Optional[str] = Header(default=None)) -> Dict[str, 
 @app.get("/v1/snapshot")
 async def snapshot(
     modalities: str = Query(default="color,body"),
+    mode: str = Query(default="single"),
+    serial: Optional[str] = Query(default=None),
+    origin_mode: str = Query(default="primary"),
     resolution: str = Query(default="hd720"),
     depth_mode: str = Query(default="neural_light"),
     body_format: str = Query(default="38"),
@@ -134,6 +137,9 @@ async def snapshot(
         session_id=sid,
         client_id="http-snapshot",
         modalities=mods,
+        mode=mode.lower(),
+        serial=serial.strip() if serial and serial.strip() else None,
+        origin_mode=origin_mode.lower(),
         resolution=resolution.lower(),
         depth_mode=depth_mode.lower(),
         body_format=body_format,

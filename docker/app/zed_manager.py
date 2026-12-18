@@ -135,6 +135,7 @@ class ClientSession:
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=2))
     created_at: float = field(default_factory=time.time)
     last_sent_mono: float = 0.0
+    next_send_mono: float = 0.0
     frames_sent: int = 0
     frames_dropped: int = 0
 
@@ -285,6 +286,7 @@ class ZedServiceManager:
                 sess.jpeg_quality = max(10, min(100, int(params["jpeg_quality"])))
             if "max_fps" in params and params["max_fps"] is not None:
                 sess.max_fps = max(0.5, min(100.0, float(params["max_fps"])))
+                sess.next_send_mono = 0.0
             if "rotate_180" in params and params["rotate_180"] is not None:
                 sess.rotate_180 = bool(params["rotate_180"])
             self._sync_demand_locked()
@@ -574,16 +576,25 @@ class ZedServiceManager:
                 with self._lock:
                     self._last_fps = float(base_meta["sensor_fps"])
                     self._total_frames += 1
+                    active_fps = self._active_profile.fps if self._active_profile is not None else 0
                     sessions = list(self._sessions.values())
 
                 if not sessions or self._loop is None:
                     continue
 
-                due = [
-                    s
-                    for s in sessions
-                    if s.max_fps <= 0 or (now_mono - s.last_sent_mono) >= (1.0 / s.max_fps) * 0.92
-                ]
+                due: List[ClientSession] = []
+                for s in sessions:
+                    if s.max_fps <= 0 or (active_fps > 0 and s.max_fps >= active_fps - 1e-6):
+                        due.append(s)
+                        continue
+                    step = 1.0 / s.max_fps
+                    tol = min(0.004, step * 0.08)
+                    if s.next_send_mono <= 0.0 or (now_mono + tol) >= s.next_send_mono:
+                        due.append(s)
+                        if s.next_send_mono <= 0.0 or (now_mono - s.next_send_mono) > step:
+                            s.next_send_mono = now_mono + step
+                        else:
+                            s.next_send_mono += step
                 if not due:
                     continue
 

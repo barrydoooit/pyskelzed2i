@@ -405,6 +405,8 @@ struct CameraNode {
     std::vector<std::shared_ptr<CamPlaneFrame>> plane_pool;
 
     std::atomic<uint64_t> grab_count{0};
+    std::mutex* grab_notify_mtx = nullptr;
+    std::condition_variable* grab_notify_cv = nullptr;
     std::atomic<bool> stop_flag{false};
     std::thread grab_thread;
 
@@ -605,7 +607,15 @@ struct CameraNode {
                 }
                 record_plane(pf);
             }
-            grab_count.fetch_add(1ULL, std::memory_order_release);
+            if (grab_notify_mtx && grab_notify_cv) {
+                {
+                    std::lock_guard<std::mutex> lk(*grab_notify_mtx);
+                    grab_count.fetch_add(1ULL, std::memory_order_release);
+                }
+                grab_notify_cv->notify_all();
+            } else {
+                grab_count.fetch_add(1ULL, std::memory_order_release);
+            }
         }
     }
 };
@@ -644,6 +654,8 @@ struct Zs2FusionDevice {
     FusionFrameSlot slots[kFusionNumSlots];
     std::mutex mtx;
     std::condition_variable cv_frame;
+    std::mutex grab_mtx;
+    std::condition_variable cv_grab;
     int latest_slot = -1;
     uint64_t frame_seq = 0;
 
@@ -766,7 +778,61 @@ struct Zs2FusionDevice {
         uint64_t pose_refresh_counter = 0;
         uint64_t last_fts_ns = 0ULL;
 
+        std::vector<size_t> local_indices;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (nodes[i]->is_local && nodes[i]->camera_opened) {
+                local_indices.push_back(i);
+            }
+        }
+        /* When every subscribed camera runs locally in INTRA_PROCESS shared memory,
+         * pace sl::Fusion::process() strictly once per producer-consumer grab barrier
+         * instead of 1 kHz polling, preventing internal SDK synchronizer lock stalls. */
+        const bool pace_on_all_local = (!local_indices.empty() && local_indices.size() == nodes.size());
+        const int pace_timeout_ms = std::max(30, std::min(150, (cfg.fps > 0) ? (1600 / cfg.fps) : 60));
+
+        if (pace_on_all_local) {
+            const double t_prime = now_monotonic_sec();
+            while (!stop_requested.load(std::memory_order_acquire) && (now_monotonic_sec() - t_prime) < 3.0) {
+                std::unique_lock<std::mutex> glk(grab_mtx);
+                const bool ready = cv_grab.wait_for(glk, std::chrono::milliseconds(20), [&]() {
+                    if (stop_requested.load(std::memory_order_acquire)) return true;
+                    for (size_t idx : local_indices) {
+                        if (nodes[idx]->grab_count.load(std::memory_order_acquire) < 3ULL) {
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+                if (ready) break;
+            }
+        }
+
+        std::vector<uint64_t> last_grabs(nodes.size(), 0ULL);
+        {
+            std::lock_guard<std::mutex> glk(grab_mtx);
+            for (size_t idx : local_indices) {
+                last_grabs[idx] = nodes[idx]->grab_count.load(std::memory_order_acquire);
+            }
+        }
+
         while (!stop_requested.load(std::memory_order_acquire)) {
+            if (pace_on_all_local) {
+                std::unique_lock<std::mutex> glk(grab_mtx);
+                cv_grab.wait_for(glk, std::chrono::milliseconds(pace_timeout_ms), [&]() {
+                    if (stop_requested.load(std::memory_order_acquire)) return true;
+                    for (size_t idx : local_indices) {
+                        if (nodes[idx]->grab_count.load(std::memory_order_acquire) <= last_grabs[idx]) {
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+                if (stop_requested.load(std::memory_order_acquire)) break;
+                for (size_t idx : local_indices) {
+                    last_grabs[idx] = nodes[idx]->grab_count.load(std::memory_order_acquire);
+                }
+            }
+
             if (reset_requested.exchange(false, std::memory_order_acq_rel)) {
                 if (fusion_body_enabled) {
                     fusion.disableBodyTracking();
@@ -784,12 +850,16 @@ struct Zs2FusionDevice {
                                   proc_rc == sl::FUSION_ERROR_CODE::FUSION_INCONSISTENT_FPS ||
                                   proc_rc == sl::FUSION_ERROR_CODE::FUSION_FPS_TOO_LOW);
             if (!proc_ok) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (!pace_on_all_local) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 continue;
             }
             const uint64_t fts_ns = fusion.getCurrentTimeStamp().getNanoseconds();
             if (fts_ns > 0ULL && fts_ns == last_fts_ns) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (!pace_on_all_local) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 continue;
             }
             if (fts_ns > 0ULL) {
@@ -1494,6 +1564,8 @@ ZS2_API Zs2FusionDevice* zs2_fusion_open(const Zs2FusionConfig* cfg_in, char* er
     if (use_loopback_multi) {
         for (auto& node : dev->nodes) {
             if (!node->is_local || !node->camera_opened) continue;
+            node->grab_notify_mtx = &dev->grab_mtx;
+            node->grab_notify_cv = &dev->cv_grab;
             node->grab_count.store(0ULL, std::memory_order_release);
             node->stop_flag.store(false, std::memory_order_release);
             node->grab_thread = std::thread(&CameraNode::publisher_loop, node.get());
@@ -1527,6 +1599,7 @@ ZS2_API Zs2FusionDevice* zs2_fusion_open(const Zs2FusionConfig* cfg_in, char* er
     init_fp.synchronization_parameters.windows_size = static_cast<double>(cfg.sync_window_ms);
     init_fp.synchronization_parameters.keep_last_data = (cfg.max_lateness_ms > 0.0f);
     init_fp.synchronization_parameters.maximum_lateness = static_cast<double>(cfg.max_lateness_ms);
+    init_fp.synchronization_parameters.data_source_timeout = 1000.0;
     const auto& prim = dev->nodes[dev->primary_index];
     if (!use_loopback_multi && prim->width > 0 && prim->height > 0) {
         init_fp.maximum_working_resolution = sl::Resolution(prim->width, prim->height);
@@ -1628,7 +1701,14 @@ ZS2_API int zs2_fusion_start(Zs2FusionDevice* dev, char* err_buf, size_t err_cap
         return 0;
     }
     if (dev->fusion_thread.joinable()) {
-        dev->stop_requested.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(dev->grab_mtx);
+            dev->stop_requested.store(true, std::memory_order_release);
+        }
+        dev->cv_grab.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(dev->mtx);
+        }
         dev->cv_frame.notify_all();
         dev->fusion_thread.join();
     }
@@ -1638,7 +1718,10 @@ ZS2_API int zs2_fusion_start(Zs2FusionDevice* dev, char* err_buf, size_t err_cap
 
     for (auto& node : dev->nodes) {
         if (!node->is_local || !node->camera_opened) continue;
+        node->grab_notify_mtx = &dev->grab_mtx;
+        node->grab_notify_cv = &dev->cv_grab;
         if (!node->grab_thread.joinable()) {
+            node->grab_count.store(0ULL, std::memory_order_release);
             node->stop_flag.store(false, std::memory_order_release);
             node->grab_thread = std::thread(&CameraNode::publisher_loop, node.get());
         }
@@ -1649,7 +1732,14 @@ ZS2_API int zs2_fusion_start(Zs2FusionDevice* dev, char* err_buf, size_t err_cap
 
 ZS2_API void zs2_fusion_stop(Zs2FusionDevice* dev) {
     if (!dev) return;
-    dev->stop_requested.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(dev->grab_mtx);
+        dev->stop_requested.store(true, std::memory_order_release);
+    }
+    dev->cv_grab.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(dev->mtx);
+    }
     dev->cv_frame.notify_all();
     if (dev->fusion_thread.joinable()) {
         dev->fusion_thread.join();

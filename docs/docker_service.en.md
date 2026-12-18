@@ -219,6 +219,9 @@ Query parameters:
 | Parameter | Default | Values |
 | :--- | :--- | :--- |
 | `modalities` | `color,body` | Comma-separated subset of `color`, `depth`, `body`, `imu` |
+| `mode` | `single` | `single` or `fusion` |
+| `serial` | *(empty)* | Optional camera serial (or primary camera serial in `fusion` mode) |
+| `origin_mode` | `primary` | `primary` or `world` (used in `fusion` mode) |
 | `resolution` | `hd720` | `vga`, `hd720`, `hd1080`, `hd2k` |
 | `depth_mode` | `neural_light` | `none`, `performance`, `quality`, `ultra`, `neural_light`, `neural`, `neural_plus` |
 | `body_format` | `38` | `18`, `34`, `38` |
@@ -361,6 +364,7 @@ pip install websockets
 python docker/app/client_example.py \
   --host 127.0.0.1 --port 8765 \
   --modalities body,color,imu \
+  --mode fusion --origin-mode world \
   --resolution hd720 --fps 30 --frames 60
 ```
 
@@ -437,9 +441,9 @@ asyncio.run(consume())
 
 ## 7. Multi-Camera Fusion Setup
 
-1. Attach additional ZED cameras via separate USB 3.0 root controllers (recommended for full bandwidth) and add their V4L2 device nodes (e.g. `/dev/video2:/dev/video2`, `/dev/video3:/dev/video3`) under `devices:` in `docker/docker-compose.yml`.
-2. Export a calibrated ZED360 JSON configuration file and save it as `docker/config/zed360_config.json`.
-3. Recreate the container (`docker compose up -d`), then connect clients with `"mode": "fusion"` (and `"origin_mode": "primary"` or `"world"`).
+1. Attach additional ZED cameras via direct USB 3.0 root ports (or separate xHCI controllers when available) and uncomment/add their V4L2 device nodes (e.g. `/dev/video2:/dev/video2`, `/dev/video3:/dev/video3`) under `devices:` in `docker/docker-compose.yml`.
+2. Export a calibrated ZED360 JSON configuration file (using `INTRA PROCESS` communication for cameras on the same host) and save it as `docker/config/zed360_config.json`.
+3. Recreate the container (`docker compose up -d`), then connect clients with `"mode": "fusion"` (and `"origin_mode": "primary"` or `"world"`). Local multi-camera `INTRA_PROCESS` fusion uses producer-consumer grab barrier pacing so `sl::Fusion::process()` executes strictly once per synchronized frame cycle at full camera frame rate (30 FPS).
 
 ---
 

@@ -71,6 +71,13 @@ def main() -> int:
     parser.add_argument("--body-model", choices=list(_MODEL_MAP), default="accurate")
     parser.add_argument("--secondary-views", action="store_true")
     parser.add_argument("--duration", type=float, default=8.0)
+    parser.add_argument("--min-fps", type=float, default=0.0, help="Optional minimum Fusion FPS threshold (0 = disable)")
+    parser.add_argument(
+        "--min-fused-cams",
+        type=float,
+        default=0.0,
+        help="Optional minimum mean_camera_fused threshold (0 = disable)",
+    )
     parser.add_argument("--sdk-verbose", type=int, default=0)
     args = parser.parse_args()
 
@@ -195,7 +202,11 @@ def main() -> int:
                 assert exp_end == frame.exposure_end_timestamp_ns
                 if frame.image_sync_trigger and frame.imu_timestamp_ns > 0:
                     primary_sync_ok += 1
-                    expected_exp = frame.imu_timestamp_ns + (frame.image_timestamp_ns - frame.imu_timestamp_ns) // 2
+                    expected_exp = (
+                        frame.imu_timestamp_ns + (frame.image_timestamp_ns - frame.imu_timestamp_ns) // 2
+                        if frame.image_timestamp_ns >= frame.imu_timestamp_ns
+                        else frame.image_timestamp_ns
+                    )
                     assert exp_end == expected_exp
 
                 if args.secondary_views and len(frame.camera_views) > 1:
@@ -213,7 +224,8 @@ def main() -> int:
                 last_skel_fps = frame.skeleton_fps
                 last_cam_summary = [
                     f"{cv.serial}({'P' if cv.is_primary else 'S'}):present={int(cv.is_present)},"
-                    f"fps={cv.received_fps:.1f},lat={cv.synced_latency_ms:.1f}ms,state={cv.sender_state}"
+                    f"fps={cv.received_fps:.1f},lat={cv.synced_latency_ms:.1f}ms,"
+                    f"dt={cv.delta_ts_ms:.1f}ms,state={cv.sender_state}"
                     for cv in frame.camera_views
                 ]
 
@@ -258,6 +270,12 @@ def main() -> int:
     if primary_rgb_ok < max(1, int(n_frames * 0.8)):
         print(f"FAIL: Primary RGB presence too low ({primary_rgb_ok}/{n_frames}).")
         return 3
+    if args.min_fps > 0.0 and last_sensor_fps < args.min_fps:
+        print(f"FAIL: Fusion FPS {last_sensor_fps:.2f} below --min-fps {args.min_fps:.2f}.")
+        return 4
+    if args.min_fused_cams > 0.0 and mean_fused < args.min_fused_cams:
+        print(f"FAIL: mean_camera_fused {mean_fused:.2f} below --min-fused-cams {args.min_fused_cams:.2f}.")
+        return 5
 
     print("RESULT: LIVE MULTI-CAMERA FUSION VERIFICATION PASSED.")
     return 0

@@ -20,6 +20,8 @@ async def run_client(args: argparse.Namespace) -> None:
         "client_id": args.client_id,
         "modalities": modalities,
         "mode": args.mode,
+        "serial": args.serial,
+        "origin_mode": args.origin_mode,
         "resolution": args.resolution,
         "fps": args.fps,
         "depth_mode": args.depth_mode,
@@ -60,9 +62,16 @@ async def run_client(args: argparse.Namespace) -> None:
             if count == 1 or count % 15 == 0:
                 elapsed = max(1e-3, time.monotonic() - t0)
                 bodies = hdr.get("bodies", [])
+                fusion_info = ""
+                if "mean_camera_fused" in hdr:
+                    fusion_info = (
+                        f" | fused={hdr['mean_camera_fused']:.2f} "
+                        f"| stdev={hdr.get('mean_stdev_between_camera_ms', 0.0):.1f}ms"
+                    )
                 print(
                     f"seq={hdr['frame_seq']:4d} | rx_fps={count/elapsed:5.1f} | "
-                    f"cam_fps={hdr['sensor_fps']:5.1f} | exp_end_ns={hdr['exposure_end_timestamp_ns']} | "
+                    f"cam_fps={hdr['sensor_fps']:5.1f}{fusion_info} | "
+                    f"exp_end_ns={hdr['exposure_end_timestamp_ns']} | "
                     f"bodies={len(bodies)} | color={c_len}B | depth={d_len}B"
                 )
             if args.frames > 0 and count >= args.frames:
@@ -77,6 +86,8 @@ def main() -> None:
     p.add_argument("--client-id", default="remote-cli")
     p.add_argument("--modalities", default="body,color")
     p.add_argument("--mode", choices=["single", "fusion"], default="single")
+    p.add_argument("--serial", default=None)
+    p.add_argument("--origin-mode", choices=["primary", "world"], default="primary")
     p.add_argument("--resolution", choices=["vga", "hd720", "hd1080", "hd2k"], default="hd720")
     p.add_argument("--fps", type=int, default=30)
     p.add_argument("--depth-mode", default="neural_light")

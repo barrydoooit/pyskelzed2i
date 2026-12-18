@@ -181,6 +181,9 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 | 參數 | 預設值 | 可選值 |
 | :--- | :--- | :--- |
 | `modalities` | `color,body` | 逗號分隔之 `color`、`depth`、`body`、`imu` 子集 |
+| `mode` | `single` | `single` 或 `fusion` |
+| `serial` | *(空)* | 選填相機序號（`fusion` 模式為指定主相機序號） |
+| `origin_mode` | `primary` | `primary` 或 `world`（僅 `fusion` 模式有效） |
 | `resolution` | `hd720` | `vga`、`hd720`、`hd1080`、`hd2k` |
 | `depth_mode` | `neural_light` | `none`、`performance`、`quality`、`ultra`、`neural_light`、`neural`、`neural_plus` |
 | `body_format` | `38` | `18`、`34`、`38` |
@@ -276,6 +279,7 @@ pip install websockets
 python docker/app/client_example.py \
   --host 127.0.0.1 --port 8765 \
   --modalities body,color,imu \
+  --mode fusion --origin-mode world \
   --resolution hd720 --fps 30 --frames 60
 ```
 
@@ -352,9 +356,9 @@ asyncio.run(consume())
 
 ## 7. 多相機融合設定
 
-1. 將多台 ZED 相機建議分別接於獨立的 USB 3.0 控制器，並在 `docker/docker-compose.yml` 的 `devices:` 下補上對應節點（例如 `/dev/video2:/dev/video2`、`/dev/video3:/dev/video3`）。
-2. 將 ZED360 標定完成的外參檔案放至 `docker/config/zed360_config.json`。
-3. 執行 `docker compose up -d` 重新掛載設定，客戶端訂閱時指定 `"mode": "fusion"`（可選 `"origin_mode": "primary"` 或 `"world"`）即可啟用官方融合骨架。
+1. 將多台 ZED 相機接於直連 USB 3.0 根連接埠（若主機板具備獨立控制器則優先分流），並在 `docker/docker-compose.yml` 的 `devices:` 下取消註解或補上對應節點（例如 `/dev/video2:/dev/video2`、`/dev/video3:/dev/video3`）。
+2. 將 ZED360 標定完成的外參檔案（同機多相機使用 `INTRA PROCESS` 模式）放至 `docker/config/zed360_config.json`。
+3. 執行 `docker compose up -d` 重新掛載設定，客戶端訂閱時指定 `"mode": "fusion"`（可選 `"origin_mode": "primary"` 或 `"world"`）即可啟用官方融合骨架。本機多相機 `INTRA_PROCESS` 融合採用生產者-消費者採集柵欄節拍，每個同步影格週期僅觸發一次 `sl::Fusion::process()`，可穩定維持滿幀 30 FPS 與低延遲。
 
 ---
 

@@ -162,7 +162,11 @@ def main() -> int:
                     assert frame.imu_timestamp_ns > 1_000_000_000_000_000_000
                     if frame.image_sync_trigger:
                         sync_trigger_frames += 1
-                        expected_exp_end = frame.imu_timestamp_ns + (frame.image_timestamp_ns - frame.imu_timestamp_ns) // 2
+                        expected_exp_end = (
+                            frame.imu_timestamp_ns + (frame.image_timestamp_ns - frame.imu_timestamp_ns) // 2
+                            if frame.image_timestamp_ns >= frame.imu_timestamp_ns
+                            else frame.image_timestamp_ns
+                        )
                         assert frame.exposure_end_timestamp_ns == expected_exp_end
                         assert frame.get_exposure_end_timestamp_ns() == expected_exp_end
                         imu_minus_img_ms.append((frame.imu_timestamp_ns - frame.image_timestamp_ns) * 1e-6)
