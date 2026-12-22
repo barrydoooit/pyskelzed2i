@@ -208,13 +208,16 @@ Request body (all fields optional):
   "modalities": ["color", "body"],
   "mode": "single",
   "serial": null,
+  "camera_views": "primary",
   "resolution": "hd720",
   "fps": 30,
   "depth_mode": "neural_light",
   "body_format": "38",
   "body_model": "accurate",
   "origin_mode": "primary",
-  "rotate_180": false
+  "rotate_180": false,
+  "detection_confidence_threshold": 60.0,
+  "depth_max_m": 6.5
 }
 ```
 
@@ -237,13 +240,16 @@ Query parameters:
 | `modalities` | `color,body` | Comma-separated subset of `color`, `depth`, `body`, `imu` |
 | `mode` | `single` | `single` or `fusion` |
 | `serial` | *(empty)* | Optional camera serial (or primary camera serial in `fusion` mode) |
+| `camera_views` | `primary` | `primary` (primary camera only) or `all` (all synchronized cameras in `fusion` mode) |
 | `origin_mode` | `primary` | `primary` or `world` (used in `fusion` mode) |
 | `resolution` | `hd720` | `vga`, `hd720`, `hd1080`, `hd2k` |
 | `depth_mode` | `neural_light` | `none`, `performance`, `quality`, `ultra`, `neural_light`, `neural`, `neural_plus` |
 | `body_format` | `38` | `18`, `34`, `38` |
 | `body_model` | `accurate` | `fast`, `medium`, `accurate` |
+| `color_encoding` | `jpeg` | `jpeg` or `raw_bgrx` |
+| `depth_encoding` | `png16` | `png16` or `raw_u16` |
 | `jpeg_quality` | `85` | `10`–`100` |
-| `output` | `json` | `json` (returns frame metadata + `bodies` + `imu` + `camera_meta`) or `jpeg` (returns raw `image/jpeg` bytes of the rectified left RGB view) |
+| `output` | `json` | `json` (frame metadata + `bodies` + `imu` + `camera_meta`), `jpeg` (primary rectified left RGB `image/jpeg`), or `binary` (full packed binary frame, including all synchronized cameras when `camera_views=all`) |
 
 ---
 
@@ -280,6 +286,7 @@ Immediately after opening the WebSocket (within 15 seconds), the client MUST sen
 | `modalities` | `["body"]` | Non-empty list from `{"color", "depth", "body", "imu"}`. |
 | `mode` | `"single"` | `"single"` or `"fusion"` (multi-camera `Zed2iFusionSensor`). |
 | `serial` | `null` | Optional camera serial string (or primary camera serial in `"fusion"` mode). |
+| `camera_views` | `"primary"` | `"primary"` (default, primary camera RGB/Depth only — wire-compatible with v1.0.x) or `"all"` (stream synchronized RGB and/or Depth from every camera in `"fusion"` mode, with per-camera byte offsets and live IMU-leveled `pose_4x4` in `header["camera_views"]`). |
 | `resolution` | `"hd720"` | `"vga"`, `"hd720"`, `"hd1080"`, `"hd2k"`. |
 | `fps` | `30` | Target camera frame rate (`1`–`100`). |
 | `depth_mode` | `"neural_light"` | `"none"`, `"performance"`, `"quality"`, `"ultra"`, `"neural_light"`, `"neural"`, `"neural_plus"`. Automatically forced to `"none"` if no active client requests `depth` or `body`. |
@@ -298,7 +305,7 @@ Immediately after opening the WebSocket (within 15 seconds), the client MUST sen
    ```json
    {"type": "starting", "session_id": "ws-a1b2c3d4e5", "modalities": ["body", "color", "imu"]}
    ```
-2. **`hello`** (text JSON): Sent once the camera is streaming. Includes `camera_meta` (serials, resolution `[W, H]`, `body_format`, `joint_names`, `bone_connections`, `color_intrinsics`, `baseline_m`, and `camera_poses` in fusion mode).
+2. **`hello`** (text JSON): Sent once the camera is streaming. Includes `camera_views` and `camera_meta` (serials, resolution `[W, H]`, `body_format`, `joint_names`, `bone_connections`, `color_intrinsics`, per-camera `camera_intrinsics` map keyed by serial, `baseline_m`, and `camera_poses` in fusion mode).
 3. **`error`** (text JSON): Sent if subscription validation or camera startup fails, followed by WebSocket close.
 4. **Mid-stream control & `ping`/`pong` clock probes**: The client may send `{"type": "ping", "client_tx_ns": <int>, "seq": <any>}` at **any** phase — before sending the subscription JSON (without waking the camera), during `starting` while the camera warms up, or at any time during active streaming. The server replies immediately with:
    ```json
@@ -342,6 +349,11 @@ The service never mutates raw frame timestamps (`exposure_end_timestamp_ns`, `im
 ```
 
 `color_len` and `depth_len` are integer fields inside the JSON header (`0` if that modality was not requested by this client).
+
+When `camera_views == "all"` (synchronized multi-camera RGB/Depth in `"fusion"` mode):
+- The binary payload concatenates each camera's `(color_bytes, depth_bytes)` sequentially, placing the primary camera first so byte offset `0` still holds the primary camera's `color_len` and `depth_len`.
+- The JSON header adds `"payload_len"` and `"camera_views": [...]`, where each entry carries `"serial"`, `"is_primary"`, `"is_present"`, `"width"`, `"height"`, `"exposure_end_timestamp_ns"`, `"image_timestamp_ns"`, `"delta_ts_ms"`, live IMU-leveled `"pose_4x4"` (`T_origin_cam` in ZED `LEFT_HANDED_Y_UP`), and byte-slice descriptors `"color_offset"`, `"color_len"`, `"color_encoding"`, `"depth_offset"`, `"depth_len"`, `"depth_encoding"` relative to `4 + hdr_len`.
+- When `camera_views == "primary"` (the default), `"camera_views"` is omitted from frame headers and the binary layout is identical to v1.0.x.
 
 ### 5.5 Frame Header JSON Schema
 

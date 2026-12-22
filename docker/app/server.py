@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import math
 import os
 import time
 import uuid
@@ -16,17 +17,39 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from .zed_manager import (
+    DEFAULT_DEPTH_MAX_M as FALLBACK_DEPTH_MAX_M,
+    DEFAULT_DETECTION_CONFIDENCE_THRESHOLD as FALLBACK_DETECTION_CONFIDENCE_THRESHOLD,
+    MAX_DEPTH_MAX_M,
+    MAX_DETECTION_CONFIDENCE_THRESHOLD,
+    MIN_DEPTH_MAX_M,
+    MIN_DETECTION_CONFIDENCE_THRESHOLD,
     VALID_MODALITIES,
     ClientSession,
     PipelineProfile,
     ZedServiceManager,
+    parse_camera_views,
+    parse_confidence_threshold,
+    parse_depth_max_m,
 )
 
 IDLE_TIMEOUT_SEC = float(os.environ.get("ZED_IDLE_TIMEOUT_SEC", "15"))
 FUSION_CONFIG = os.environ.get("ZED_FUSION_CONFIG", "/app/config/zed360_config.json")
 API_TOKEN = os.environ.get("ZED_API_TOKEN", "").strip()
+DEFAULT_DETECTION_CONFIDENCE_THRESHOLD = parse_confidence_threshold(
+    os.environ.get("ZED_DETECTION_CONFIDENCE_THRESHOLD"),
+    FALLBACK_DETECTION_CONFIDENCE_THRESHOLD,
+)
+DEFAULT_DEPTH_MAX_M = parse_depth_max_m(
+    os.environ.get("ZED_DEPTH_MAX_M"),
+    FALLBACK_DEPTH_MAX_M,
+)
 
-manager = ZedServiceManager(idle_timeout_sec=IDLE_TIMEOUT_SEC, fusion_config_path=FUSION_CONFIG)
+manager = ZedServiceManager(
+    idle_timeout_sec=IDLE_TIMEOUT_SEC,
+    fusion_config_path=FUSION_CONFIG,
+    default_detection_confidence_threshold=DEFAULT_DETECTION_CONFIDENCE_THRESHOLD,
+    default_depth_max_m=DEFAULT_DEPTH_MAX_M,
+)
 
 
 def _check_token(token: Optional[str]) -> None:
@@ -68,13 +91,28 @@ async def lifespan(_app: FastAPI):
         manager.shutdown()
 
 
-app = FastAPI(title="pyzedskel2 On-Demand ZED Service", version="1.0.2", lifespan=lifespan)
+app = FastAPI(title="pyzedskel2 On-Demand ZED Service", version="1.1.0", lifespan=lifespan)
+
+
+def _parse_optional_ws_float(raw: Any, name: str, lo: float, hi: float) -> Optional[float]:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid {name}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {name}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Invalid {name}")
+    return round(max(lo, min(hi, val)), 2)
 
 
 class WakeRequest(BaseModel):
     modalities: List[str] = Field(default_factory=lambda: ["color", "body"])
     mode: str = "single"
     serial: Optional[str] = None
+    camera_views: str = "primary"
     resolution: str = "hd720"
     fps: int = 30
     depth_mode: str = "neural_light"
@@ -82,6 +120,16 @@ class WakeRequest(BaseModel):
     body_model: str = "accurate"
     origin_mode: str = "primary"
     rotate_180: bool = False
+    detection_confidence_threshold: Optional[float] = Field(
+        default=None,
+        ge=MIN_DETECTION_CONFIDENCE_THRESHOLD,
+        le=MAX_DETECTION_CONFIDENCE_THRESHOLD,
+    )
+    depth_max_m: Optional[float] = Field(
+        default=None,
+        ge=MIN_DEPTH_MAX_M,
+        le=MAX_DEPTH_MAX_M,
+    )
 
 
 @app.get("/v1/health")
@@ -114,25 +162,36 @@ async def devices(x_zed_token: Optional[str] = Header(default=None)) -> Dict[str
 @app.post("/v1/wake")
 async def wake(req: WakeRequest, x_zed_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     _check_token(x_zed_token)
+    try:
+        cam_views = parse_camera_views(req.camera_views)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     mods = {m.lower() for m in req.modalities} & VALID_MODALITIES
     if not mods:
         mods = {"color"}
+    mode = req.mode.lower()
+    need_color = "color" in mods
     need_depth = "depth" in mods
     need_body = "body" in mods
     dm = req.depth_mode.lower() if (need_depth or need_body) else "none"
     prof = PipelineProfile(
-        mode=req.mode.lower(),
+        mode=mode,
         serial=req.serial,
         resolution=req.resolution.lower(),
         fps=req.fps,
         depth_mode=dm,
-        need_color="color" in mods,
+        need_color=need_color,
         need_depth=need_depth,
         need_body=need_body,
+        need_secondary_views=(mode == "fusion" and cam_views == "all" and (need_color or need_depth)),
         body_format=req.body_format,
         body_model=req.body_model.lower(),
         origin_mode=req.origin_mode.lower(),
         rotate_180=req.rotate_180,
+        detection_confidence_threshold=parse_confidence_threshold(
+            req.detection_confidence_threshold, manager.default_detection_confidence_threshold
+        ),
+        depth_max_m=parse_depth_max_m(req.depth_max_m, manager.default_depth_max_m),
     )
     manager.manual_wake(prof)
     ok, meta, err = await asyncio.to_thread(manager.wait_until_running, 240.0)
@@ -152,13 +211,26 @@ async def snapshot(
     modalities: str = Query(default="color,body"),
     mode: str = Query(default="single"),
     serial: Optional[str] = Query(default=None),
+    camera_views: str = Query(default="primary", pattern="^(primary|all)$"),
     origin_mode: str = Query(default="primary"),
     resolution: str = Query(default="hd720"),
     depth_mode: str = Query(default="neural_light"),
     body_format: str = Query(default="38"),
     body_model: str = Query(default="accurate"),
+    detection_confidence_threshold: Optional[float] = Query(
+        default=None,
+        ge=MIN_DETECTION_CONFIDENCE_THRESHOLD,
+        le=MAX_DETECTION_CONFIDENCE_THRESHOLD,
+    ),
+    depth_max_m: Optional[float] = Query(
+        default=None,
+        ge=MIN_DEPTH_MAX_M,
+        le=MAX_DEPTH_MAX_M,
+    ),
+    color_encoding: str = Query(default="jpeg", pattern="^(jpeg|raw_bgrx)$"),
+    depth_encoding: str = Query(default="png16", pattern="^(png16|raw_u16)$"),
     jpeg_quality: int = Query(default=85, ge=10, le=100),
-    output: str = Query(default="json", pattern="^(json|jpeg)$"),
+    output: str = Query(default="json", pattern="^(json|jpeg|binary)$"),
     x_zed_token: Optional[str] = Header(default=None),
 ) -> Response:
     _check_token(x_zed_token)
@@ -175,11 +247,26 @@ async def snapshot(
         modalities=mods,
         mode=mode.lower(),
         serial=serial.strip() if serial and serial.strip() else None,
+        camera_views=camera_views.lower(),
         origin_mode=origin_mode.lower(),
         resolution=resolution.lower(),
         depth_mode=depth_mode.lower(),
         body_format=body_format,
         body_model=body_model.lower(),
+        detection_confidence_threshold=(
+            parse_confidence_threshold(
+                detection_confidence_threshold, manager.default_detection_confidence_threshold
+            )
+            if detection_confidence_threshold is not None
+            else None
+        ),
+        depth_max_m=(
+            parse_depth_max_m(depth_max_m, manager.default_depth_max_m)
+            if depth_max_m is not None
+            else None
+        ),
+        color_encoding=color_encoding.lower(),
+        depth_encoding=depth_encoding.lower(),
         jpeg_quality=jpeg_quality,
     )
     manager.register_session(sess)
@@ -188,6 +275,10 @@ async def snapshot(
         if not ok:
             raise HTTPException(status_code=503, detail=err or "Camera failed to start")
         kind, data = await asyncio.wait_for(sess.queue.get(), timeout=15.0)
+        if output == "binary":
+            if kind == "bytes":
+                return Response(content=data, media_type="application/octet-stream")
+            return Response(content=data.encode("utf-8"), media_type="application/json")
         if output == "jpeg":
             if kind != "bytes":
                 raise HTTPException(status_code=500, detail="Expected binary color payload")
@@ -273,12 +364,32 @@ async def stream_ws(ws: WebSocket) -> None:
             await _close_ws(code=4400)
             return
 
+        try:
+            cam_views = parse_camera_views(req.get("camera_views"), default="primary")
+            det_conf = _parse_optional_ws_float(
+                req.get("detection_confidence_threshold"),
+                "detection_confidence_threshold",
+                MIN_DETECTION_CONFIDENCE_THRESHOLD,
+                MAX_DETECTION_CONFIDENCE_THRESHOLD,
+            )
+            depth_max_m = _parse_optional_ws_float(
+                req.get("depth_max_m"),
+                "depth_max_m",
+                MIN_DEPTH_MAX_M,
+                MAX_DEPTH_MAX_M,
+            )
+        except ValueError as exc:
+            await _send_text(json.dumps({"type": "error", "detail": str(exc)}))
+            await _close_ws(code=4400)
+            return
+
         sess = ClientSession(
             session_id=sid,
             client_id=str(req.get("client_id", sid)),
             modalities=mods,
             mode=str(req.get("mode", "single")).lower(),
             serial=str(req["serial"]) if req.get("serial") else None,
+            camera_views=cam_views,
             resolution=str(req.get("resolution", "hd720")).lower(),
             fps=max(1, min(100, int(req.get("fps", 30)))),
             depth_mode=str(req.get("depth_mode", "neural_light")).lower(),
@@ -286,13 +397,24 @@ async def stream_ws(ws: WebSocket) -> None:
             body_model=str(req.get("body_model", "accurate")).lower(),
             origin_mode=str(req.get("origin_mode", "primary")).lower(),
             rotate_180=bool(req.get("rotate_180", False)),
+            detection_confidence_threshold=det_conf,
+            depth_max_m=depth_max_m,
             color_encoding=str(req.get("color_encoding", "jpeg")).lower(),
             jpeg_quality=max(10, min(100, int(req.get("jpeg_quality", 80)))),
             depth_encoding=str(req.get("depth_encoding", "png16")).lower(),
             max_fps=max(0.5, min(100.0, float(req.get("max_fps", 30.0)))),
         )
         manager.register_session(sess)
-        await _send_text(json.dumps({"type": "starting", "session_id": sid, "modalities": sorted(mods)}))
+        await _send_text(
+            json.dumps(
+                {
+                    "type": "starting",
+                    "session_id": sid,
+                    "modalities": sorted(mods),
+                    "camera_views": cam_views,
+                }
+            )
+        )
 
         async def _receiver() -> None:
             while True:
@@ -322,6 +444,7 @@ async def stream_ws(ws: WebSocket) -> None:
                         "type": "hello",
                         "session_id": sid,
                         "modalities": sorted(sess.modalities),
+                        "camera_views": sess.camera_views,
                         "camera_meta": meta,
                     }
                 )

@@ -111,7 +111,7 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 - **`GET /v1/devices`**：在独立短生命周期子进程中枚举已连接的 ZED 相机（不让主进程占用显存）。
 - **`POST /v1/wake`**：按 JSON 参数手动预热并唤醒相机（保持运行直至调用 `/v1/sleep` 或流式客户端连接后断开）。
 - **`POST /v1/sleep`**：清除手动唤醒标志；若当前无活跃客户端则立即退出子进程进入休眠。
-- **`GET /v1/snapshot`**：按需抓取单帧。查询参数支持 `modalities`（默认 `color,body`）、`mode`（`single` / `fusion`）、`serial`、`origin_mode`（`primary` / `world`）、`resolution`（默认 `hd720`）、`depth_mode`（默认 `neural_light`）、`body_format`（默认 `38`）、`body_model`（默认 `accurate`）、`jpeg_quality`（`10`–`100`）以及 `output`（`json` 返回完整元数据＋骨架＋IMU，`jpeg` 直接返回左目 RGB `image/jpeg` 字节流）。
+- **`GET /v1/snapshot`**：按需抓取单帧。查询参数支持 `modalities`（默认 `color,body`）、`mode`（`single` / `fusion`）、`serial`、`camera_views`（`primary` / `all`）、`origin_mode`（`primary` / `world`）、`resolution`（默认 `hd720`）、`depth_mode`（默认 `neural_light`）、`body_format`（默认 `38`）、`body_model`（默认 `accurate`）、`color_encoding`、`depth_encoding`、`jpeg_quality`（`10`–`100`）以及 `output`（`json` 返回完整元数据＋骨架＋IMU，`jpeg` 直接返回主相机左目 RGB `image/jpeg`，`binary` 返回完整二进制帧，在 `camera_views=all` 时包含全部同步相机）。
 
 ---
 
@@ -144,7 +144,7 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 ```
 
 - `modalities`：非空列表，取值自 `{"color", "depth", "body", "imu"}`。
-- `mode`：`"single"` 或 `"fusion"`；`origin_mode`：`"primary"` 或 `"world"`（多机融合有效）。
+- `mode`：`"single"` 或 `"fusion"`；`origin_mode`：`"primary"` 或 `"world"`（多机融合有效）；`camera_views`：`"primary"`（默认，仅主相机 RGB／深度，完全兼容 v1.0.x）或 `"all"`（融合模式下同步输出所有相机的 RGB 与／或深度，并在帧头 `camera_views` 中附带各视角的字节偏移量、时间戳与实时 `pose_4x4`；`hello.camera_meta.camera_intrinsics` 附带各相机内参）。
 - `color_encoding`：`"jpeg"` 或 `"raw_bgrx"`；`depth_encoding`：`"png16"`（无损 16 位毫米深度 PNG）或 `"raw_u16"`（未压缩 `H x W uint16` 毫米深度，CPU 开销更低）。
 - 服务端依次返回 `{"type": "starting", ...}` 与 `{"type": "hello", "camera_meta": {...}}` 后开始推流；在**任意阶段**（发送订阅前、等待 `starting` 启动期间或流式过程中）均可随时发送 `{"type": "ping", "client_tx_ns": <int>, "seq": <any>}` 获取带 `server_rx_ns` / `server_tx_ns` / `server_monotonic_ns` 的 `pong` 对时响应（订阅前发送不会唤醒相机），订阅后亦可发送部分字段（如 `{"modalities": ["body"], "max_fps": 15}`）热更新订阅。
 
@@ -172,7 +172,7 @@ client_ts_ns = server_ts_ns - offset_ns        # 对称路径误差上界 <= rtt
 +--------------------+------------------------+------------------+------------------+
 ```
 
-JSON 头部包含真实逐帧硬件时间戳（`exposure_end_timestamp_ns`、`image_timestamp_ns`、`skeleton_timestamp_ns`、`imu_timestamp_ns`、`host_receive_timestamp_ns`、`image_sync_trigger`）、`bodies` 数组、`imu` 对象及 `color_len` / `depth_len`。详细坐标系与数据结构定义请参阅 [数据结构与坐标系说明](data_structures.zh-CN.md)。
+JSON 头部包含真实逐帧硬件时间戳（`exposure_end_timestamp_ns`、`image_timestamp_ns`、`skeleton_timestamp_ns`、`imu_timestamp_ns`、`host_receive_timestamp_ns`、`image_sync_trigger`）、`bodies` 数组、`imu` 对象及 `color_len` / `depth_len`。当 `camera_views == "all"` 时，二进制载荷按相机顺序依次拼接（主相机固定位于偏移 `0`），JSON 头部额外提供 `payload_len` 与 `camera_views` 数组（含每台相机的 `serial`、`color_offset`、`color_len`、`depth_offset`、`depth_len`、`delta_ts_ms`、`pose_4x4`）。详细坐标系与数据结构定义请参阅 [数据结构与坐标系说明](data_structures.zh-CN.md)。
 
 ---
 

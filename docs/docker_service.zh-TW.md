@@ -170,13 +170,16 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
   "modalities": ["color", "body"],
   "mode": "single",
   "serial": null,
+  "camera_views": "primary",
   "resolution": "hd720",
   "fps": 30,
   "depth_mode": "neural_light",
   "body_format": "38",
   "body_model": "accurate",
   "origin_mode": "primary",
-  "rotate_180": false
+  "rotate_180": false,
+  "detection_confidence_threshold": 60.0,
+  "depth_max_m": 6.5
 }
 ```
 
@@ -199,13 +202,16 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 | `modalities` | `color,body` | 逗號分隔之 `color`、`depth`、`body`、`imu` 子集 |
 | `mode` | `single` | `single` 或 `fusion` |
 | `serial` | *(空)* | 選填相機序號（`fusion` 模式為指定主相機序號） |
+| `camera_views` | `primary` | `primary`（僅主相機）或 `all`（融合模式下所有同步相機） |
 | `origin_mode` | `primary` | `primary` 或 `world`（僅 `fusion` 模式有效） |
 | `resolution` | `hd720` | `vga`、`hd720`、`hd1080`、`hd2k` |
 | `depth_mode` | `neural_light` | `none`、`performance`、`quality`、`ultra`、`neural_light`、`neural`、`neural_plus` |
 | `body_format` | `38` | `18`、`34`、`38` |
 | `body_model` | `accurate` | `fast`、`medium`、`accurate` |
+| `color_encoding` | `jpeg` | `jpeg` 或 `raw_bgrx` |
+| `depth_encoding` | `png16` | `png16` 或 `raw_u16` |
 | `jpeg_quality` | `85` | `10`–`100` |
-| `output` | `json` | `json`（回傳幀中繼資料 + `bodies` + `imu` + `camera_meta`）或 `jpeg`（直接回傳校正後左目 RGB 的 `image/jpeg` 圖片位元組） |
+| `output` | `json` | `json`（回傳幀中繼資料 + `bodies` + `imu` + `camera_meta`）、`jpeg`（主相機左目 RGB `image/jpeg`）或 `binary`（完整二進位影格，於 `camera_views=all` 時包含全部同步相機） |
 
 ---
 
@@ -242,6 +248,7 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 | `modalities` | `["body"]` | 必填非空列表，取自 `{"color", "depth", "body", "imu"}`。 |
 | `mode` | `"single"` | `"single"`（單機）或 `"fusion"`（多機融合 `Zed2iFusionSensor`）。 |
 | `serial` | `null` | 選填相機序號字串（在 `"fusion"` 模式為指定主相機序號）。 |
+| `camera_views` | `"primary"` | `"primary"`（預設，僅傳送主相機 RGB／深度，與 v1.0.x 完全相容）或 `"all"`（融合模式下同步傳送所有相機的 RGB 與／或深度，並於標頭 `camera_views` 附帶各視角位元組偏移量與即時 IMU 重力校平 `pose_4x4`）。 |
 | `resolution` | `"hd720"` | `"vga"`、`"hd720"`、`"hd1080"`、`"hd2k"`。 |
 | `fps` | `30` | 目標相機幀率（`1`–`100`）。 |
 | `depth_mode` | `"neural_light"` | `"none"`、`"performance"`、`"quality"`、`"ultra"`、`"neural_light"`、`"neural"`、`"neural_plus"`。若所有客戶端皆未請求 `depth` 與 `body`，會自動降為 `"none"`。 |
@@ -257,7 +264,7 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 ### 5.2 伺服器控制訊息
 
 1. **`starting`**（JSON 文字）：收到訂閱後立即回覆，表示工作子進程正在啓動相機。
-2. **`hello`**（JSON 文字）：相機進入串流後發送，附帶 `camera_meta`（序號、解析度 `[W, H]`、`body_format`、`joint_names`、`bone_connections`、`color_intrinsics`、`baseline_m`，融合模式另含 `camera_poses`）。
+2. **`hello`**（JSON 文字）：相機進入串流後發送，附帶 `camera_views` 與 `camera_meta`（序號、解析度 `[W, H]`、`body_format`、`joint_names`、`bone_connections`、`color_intrinsics`、按序號索引之全相機 `camera_intrinsics`、`baseline_m`，融合模式另含 `camera_poses`）。
 3. **`error`**（JSON 文字）：訂閱參數錯誤或相機啓動失敗時回覆並關閉連線。
 4. **動態更新與 `ping`/`pong` 對時探測**：客戶端可在**任意階段**發送 `{"type": "ping", "client_tx_ns": <int>, "seq": <any>}`——包含送出訂閱 JSON 之前（不會喚醒相機）、等待相機冷啓動的 `starting` 期間，或 30 FPS 串流進行中的任意時刻。伺服器會立即回覆：
    ```json
@@ -301,6 +308,11 @@ docker exec pyzedskel2-service /opt/pyzedskel2/bin/test_abi_layout
 ```
 
 JSON 標頭內含 `color_len` 與 `depth_len`（單位為位元組；未請求該模態時為 `0`）。
+
+當 `camera_views == "all"`（融合模式下同時串流多台相機的 RGB／深度）時：
+- 二進位載荷依相機順序串接各台相機的 `(color_bytes, depth_bytes)`，主相機固定排於第 0 位，因此起始偏移 `0` 仍對應主相機的 `color_len` 與 `depth_len`。
+- JSON 標頭額外附帶 `payload_len` 與 `camera_views` 陣列，每筆包含 `serial`、`is_primary`、`is_present`、`width`、`height`、`exposure_end_timestamp_ns`、`image_timestamp_ns`、`delta_ts_ms`、即時 IMU 重力校平之 `pose_4x4`（ZED `LEFT_HANDED_Y_UP` 下的 `T_origin_cam`），以及相對於 `4 + hdr_len` 的位元組切片欄位 `color_offset`、`color_len`、`color_encoding`、`depth_offset`、`depth_len`、`depth_encoding`。
+- 當 `camera_views == "primary"`（預設值）時，影格標頭不含 `camera_views`，格式與 v1.0.x 完全一致。
 
 ### 5.5 標頭主要欄位
 

@@ -243,11 +243,12 @@ async def run_client(args: argparse.Namespace) -> None:
             url = f"{url}?token={args.token}"
 
     modalities = [m.strip() for m in args.modalities.split(",") if m.strip()]
-    req = {
+    req: Dict[str, Any] = {
         "client_id": args.client_id,
         "modalities": modalities,
         "mode": args.mode,
         "serial": args.serial,
+        "camera_views": args.camera_views,
         "origin_mode": args.origin_mode,
         "resolution": args.resolution,
         "fps": args.fps,
@@ -259,6 +260,10 @@ async def run_client(args: argparse.Namespace) -> None:
         "depth_encoding": args.depth_encoding,
         "max_fps": args.max_fps,
     }
+    if args.detection_confidence_threshold is not None:
+        req["detection_confidence_threshold"] = args.detection_confidence_threshold
+    if args.depth_max_m is not None:
+        req["depth_max_m"] = args.depth_max_m
 
     clock_sync: Optional[ClockSync] = None
     if args.clock_sync_samples > 0:
@@ -266,7 +271,7 @@ async def run_client(args: argparse.Namespace) -> None:
         n = max(1, int(args.clock_sync_samples))
         clock_sync = ClockSync(window_size=n, top_k=min(3, n), clock_fn=clock_fn)
 
-    print(f"Connecting to {url} requesting modalities={modalities} ...")
+    print(f"Connecting to {url} requesting modalities={modalities} camera_views={args.camera_views} ...")
     async with websockets.connect(url, **connect_kwargs) as ws:
         if clock_sync is not None:
             valid = await sync_clock_ws_pre_subscribe(ws, clock_sync, samples=args.clock_sync_samples)
@@ -358,6 +363,13 @@ async def run_client(args: argparse.Namespace) -> None:
                             f" | fused={hdr['mean_camera_fused']:.2f} "
                             f"| stdev={hdr.get('mean_stdev_between_camera_ms', 0.0):.1f}ms"
                         )
+                    views_info = ""
+                    if "camera_views" in hdr:
+                        parts = [
+                            f"{v['serial']}:c={v.get('color_len',0)}B,d={v.get('depth_len',0)}B,dt={v.get('delta_ts_ms',0.0):+.1f}ms"
+                            for v in hdr["camera_views"]
+                        ]
+                        views_info = " | views=[" + "; ".join(parts) + "]"
                     ts_info = f"exp_end_ns={hdr['exposure_end_timestamp_ns']}"
                     if clock_sync is not None and clock_sync.ready:
                         ts_info += f" | client_exp_end_ns={clock_sync.to_client_ns(hdr['exposure_end_timestamp_ns'])}"
@@ -365,7 +377,7 @@ async def run_client(args: argparse.Namespace) -> None:
                         f"seq={hdr['frame_seq']:4d} | rx_fps={count/elapsed:5.1f} | "
                         f"cam_fps={hdr['sensor_fps']:5.1f}{fusion_info} | "
                         f"{ts_info} | "
-                        f"bodies={len(bodies)} | color={c_len}B | depth={d_len}B"
+                        f"bodies={len(bodies)} | color={c_len}B | depth={d_len}B{views_info}"
                     )
                 if args.frames > 0 and count >= args.frames:
                     break
@@ -384,12 +396,15 @@ def main() -> None:
     p.add_argument("--modalities", default="body,color")
     p.add_argument("--mode", choices=["single", "fusion"], default="single")
     p.add_argument("--serial", default=None)
+    p.add_argument("--camera-views", choices=["primary", "all"], default="primary")
     p.add_argument("--origin-mode", choices=["primary", "world"], default="primary")
     p.add_argument("--resolution", choices=["vga", "hd720", "hd1080", "hd2k"], default="hd720")
     p.add_argument("--fps", type=int, default=30)
     p.add_argument("--depth-mode", default="neural_light")
     p.add_argument("--body-format", choices=["18", "34", "38"], default="38")
     p.add_argument("--body-model", choices=["fast", "medium", "accurate"], default="accurate")
+    p.add_argument("--detection-confidence-threshold", type=float, default=None)
+    p.add_argument("--depth-max-m", type=float, default=None)
     p.add_argument("--color-encoding", choices=["jpeg", "raw_bgrx"], default="jpeg")
     p.add_argument("--jpeg-quality", type=int, default=80)
     p.add_argument("--depth-encoding", choices=["png16", "raw_u16"], default="png16")

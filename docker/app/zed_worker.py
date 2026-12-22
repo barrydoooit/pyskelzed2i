@@ -11,7 +11,18 @@ import multiprocessing as mp
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def _serialize_intrinsics(intr: Any) -> Dict[str, Any]:
+    return {
+        "fx": float(intr.fx),
+        "fy": float(intr.fy),
+        "cx": float(intr.cx),
+        "cy": float(intr.cy),
+        "width": int(intr.width),
+        "height": int(intr.height),
+    }
 
 
 def _serialize_bodies(bodies: List[Any], np_mod: Any) -> List[Dict[str, Any]]:
@@ -127,10 +138,12 @@ def camera_worker_main(
     }
 
     sensor = None
+    is_fusion = profile_dict["mode"] == "fusion"
     try:
         need_color = bool(profile_dict["need_color"])
         need_depth = bool(profile_dict["need_depth"])
         need_body = bool(profile_dict["need_body"])
+        need_secondary = bool(profile_dict.get("need_secondary_views", False))
 
         flags = 0
         if need_color or (not need_depth and not need_body):
@@ -139,13 +152,17 @@ def camera_worker_main(
             flags |= int(pzs2.StreamFlags.DEPTH)
         if need_body:
             flags |= int(pzs2.StreamFlags.BODY)
+        if is_fusion and need_secondary and (need_color or need_depth):
+            flags |= int(pzs2.StreamFlags.SECONDARY_VIEWS)
 
         res_enum = res_map.get(profile_dict["resolution"], pzs2.Resolution.HD720)
         dm_enum = depth_map.get(profile_dict["depth_mode"], pzs2.DepthMode.NONE)
         bf_enum = fmt_map.get(profile_dict["body_format"], pzs2.BodyFormat.BODY_38)
         bm_enum = model_map.get(profile_dict["body_model"], pzs2.BodyModel.ACCURATE)
+        det_conf = float(profile_dict.get("detection_confidence_threshold", 60.0))
+        depth_max_m = float(profile_dict.get("depth_max_m", 6.5))
 
-        if profile_dict["mode"] == "fusion":
+        if is_fusion:
             cfg_path = fusion_config_path if Path(fusion_config_path).is_file() else None
             origin = (
                 pzs2.FusionOriginMode.WORLD
@@ -162,11 +179,19 @@ def camera_worker_main(
                 body_format=bf_enum,
                 body_model=bm_enum,
                 stream_flags=flags,
+                detection_confidence_threshold=det_conf,
+                depth_max_m=depth_max_m,
             )
             sensor.start()
             w, h = sensor.resolution
             _, color_intr = sensor.get_intrinsics()
             stereo = sensor.get_stereo_calibration()
+            cam_intrinsics: Dict[str, Dict[str, Any]] = {}
+            for sn in sensor.camera_serials:
+                try:
+                    cam_intrinsics[str(sn)] = _serialize_intrinsics(sensor.get_camera_intrinsics(sn))
+                except Exception:
+                    pass
             meta: Dict[str, Any] = {
                 "mode": "fusion",
                 "serial": sensor.primary_serial,
@@ -177,15 +202,11 @@ def camera_worker_main(
                 "body_format": sensor.body_format.name,
                 "joint_names": list(sensor.joint_names),
                 "bone_connections": [list(pair) for pair in sensor.bone_connections],
-                "color_intrinsics": {
-                    "fx": color_intr.fx,
-                    "fy": color_intr.fy,
-                    "cx": color_intr.cx,
-                    "cy": color_intr.cy,
-                    "width": color_intr.width,
-                    "height": color_intr.height,
-                },
+                "color_intrinsics": _serialize_intrinsics(color_intr),
+                "camera_intrinsics": cam_intrinsics,
                 "baseline_m": stereo.baseline_m,
+                "detection_confidence_threshold": det_conf,
+                "depth_max_m": depth_max_m,
                 "camera_poses": {k: v.tolist() for k, v in sensor.get_camera_poses().items()},
             }
         else:
@@ -198,11 +219,14 @@ def camera_worker_main(
                 body_model=bm_enum,
                 stream_flags=flags,
                 rotate_180=bool(profile_dict["rotate_180"]),
+                detection_confidence_threshold=det_conf,
+                depth_max_m=depth_max_m,
             )
             sensor.start()
             w, h = sensor.resolution
             _, color_intr = sensor.get_intrinsics()
             stereo = sensor.get_stereo_calibration()
+            intr_dict = _serialize_intrinsics(color_intr)
             meta = {
                 "mode": "single",
                 "serial": sensor.serial,
@@ -213,22 +237,22 @@ def camera_worker_main(
                 "body_format": sensor.body_format.name,
                 "joint_names": list(sensor.joint_names),
                 "bone_connections": [list(pair) for pair in sensor.bone_connections],
-                "color_intrinsics": {
-                    "fx": color_intr.fx,
-                    "fy": color_intr.fy,
-                    "cx": color_intr.cx,
-                    "cy": color_intr.cy,
-                    "width": color_intr.width,
-                    "height": color_intr.height,
-                },
+                "color_intrinsics": intr_dict,
+                "camera_intrinsics": {str(sensor.serial): intr_dict},
                 "baseline_m": stereo.baseline_m,
+                "detection_confidence_threshold": det_conf,
+                "depth_max_m": depth_max_m,
             }
 
         ready_conn.send(("ready", meta))
         ready_conn.close()
         ready_conn = None
 
+        primary_serial = str(meta["serial"])
         last_tick_mono = 0.0
+        cached_poses: Optional[Dict[str, List[List[float]]]] = None
+        last_pose_refresh_seq = -1
+
         while not stop_event.is_set():
             try:
                 frame = sensor.wait_frame(timeout_ms=250)
@@ -249,6 +273,7 @@ def camera_worker_main(
                 want_body = bool(demand_flags[2])
                 want_imu = bool(demand_flags[3])
                 any_client = bool(demand_flags[4])
+                want_secondary = bool(demand_flags[5]) if len(demand_flags) > 5 else False
 
                 if not any_client:
                     now_m = time.monotonic()
@@ -260,9 +285,10 @@ def camera_worker_main(
                             break
                     continue
 
+                fseq = int(frame.frame_seq)
                 base_meta: Dict[str, Any] = {
                     "type": "frame",
-                    "frame_seq": int(frame.frame_seq),
+                    "frame_seq": fseq,
                     "width": int(frame.width),
                     "height": int(frame.height),
                     "sensor_fps": round(float(frame.sensor_fps), 2),
@@ -302,8 +328,68 @@ def camera_worker_main(
                     d_arr = frame.depth_mm
                     depth_pkt = (d_arr.shape, d_arr.tobytes())
 
+                views_pkt: Optional[List[Tuple[Dict[str, Any], Optional[Tuple[Tuple[int, ...], bytes]], Optional[Tuple[Tuple[int, ...], bytes]]]]] = None
+                if want_secondary:
+                    if is_fusion and (cached_poses is None or fseq <= 5 or (fseq - last_pose_refresh_seq) >= 30):
+                        try:
+                            cached_poses = {k: v.tolist() for k, v in sensor.get_camera_poses().items()}
+                            last_pose_refresh_seq = fseq
+                        except Exception:
+                            pass
+                    raw_views = getattr(frame, "camera_views", None)
+                    if raw_views:
+                        # Order with primary camera first so primary plane offsets always begin at 0
+                        ordered_views = sorted(raw_views, key=lambda cv: (0 if cv.is_primary else 1, cv.serial))
+                        views_pkt = []
+                        for cv in ordered_views:
+                            sn = str(cv.serial)
+                            is_prim = bool(cv.is_primary)
+                            if is_prim:
+                                v_color_pkt = color_pkt
+                                v_depth_pkt = depth_pkt
+                            else:
+                                v_color_pkt = None
+                                if want_color and cv.color_bgrx is not None:
+                                    vc = cv.color_bgrx
+                                    v_color_pkt = (vc.shape, vc.tobytes())
+                                v_depth_pkt = None
+                                if want_depth and cv.depth_mm is not None:
+                                    vd = cv.depth_mm
+                                    v_depth_pkt = (vd.shape, vd.tobytes())
+                            v_meta: Dict[str, Any] = {
+                                "serial": sn,
+                                "is_primary": is_prim,
+                                "is_present": bool(cv.is_present),
+                                "width": int(cv.width),
+                                "height": int(cv.height),
+                                "exposure_end_timestamp_ns": int(cv.exposure_end_timestamp_ns),
+                                "image_timestamp_ns": int(cv.image_timestamp_ns),
+                                "imu_timestamp_ns": int(cv.imu_timestamp_ns),
+                                "image_sync_trigger": bool(cv.image_sync_trigger),
+                                "delta_ts_ms": round(float(cv.delta_ts_ms), 3),
+                                "received_fps": round(float(cv.received_fps), 2),
+                                "synced_latency_ms": round(float(cv.synced_latency_ms), 2),
+                            }
+                            if cached_poses is not None and sn in cached_poses:
+                                v_meta["pose_4x4"] = cached_poses[sn]
+                            views_pkt.append((v_meta, v_color_pkt, v_depth_pkt))
+                    else:
+                        v_meta = {
+                            "serial": primary_serial,
+                            "is_primary": True,
+                            "is_present": True,
+                            "width": int(frame.width),
+                            "height": int(frame.height),
+                            "exposure_end_timestamp_ns": int(base_meta["exposure_end_timestamp_ns"]),
+                            "image_timestamp_ns": int(base_meta["image_timestamp_ns"]),
+                            "imu_timestamp_ns": int(base_meta["imu_timestamp_ns"]),
+                            "image_sync_trigger": bool(base_meta["image_sync_trigger"]),
+                            "delta_ts_ms": 0.0,
+                        }
+                        views_pkt = [(v_meta, color_pkt, depth_pkt)]
+
                 try:
-                    frame_conn.send(("frame", base_meta, bodies_data, imu_data, color_pkt, depth_pkt))
+                    frame_conn.send(("frame", base_meta, bodies_data, imu_data, color_pkt, depth_pkt, views_pkt))
                 except (BrokenPipeError, EOFError, OSError):
                     break
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import glob
 import json
+import math
 import multiprocessing as mp
 import struct
 import subprocess
@@ -17,7 +18,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import cv2
 import numpy as np
@@ -25,7 +26,54 @@ import numpy as np
 from .zed_worker import camera_worker_main, list_devices_isolated
 
 VALID_MODALITIES = {"color", "depth", "body", "imu"}
+VALID_CAMERA_VIEWS = {"primary", "all"}
+DEFAULT_DETECTION_CONFIDENCE_THRESHOLD = 60.0
+DEFAULT_DEPTH_MAX_M = 6.5
+MIN_DETECTION_CONFIDENCE_THRESHOLD = 0.0
+MAX_DETECTION_CONFIDENCE_THRESHOLD = 100.0
+MIN_DEPTH_MAX_M = 0.5
+MAX_DEPTH_MAX_M = 40.0
 _RES_RANK = {"vga": 0, "hd720": 1, "hd1080": 2, "hd2k": 3}
+
+
+def parse_camera_views(raw: Any, default: str = "primary") -> str:
+    """Validate and normalize camera_views selector ('primary' or 'all')."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return "all" if raw else "primary"
+    val = str(raw).strip().lower()
+    if val in VALID_CAMERA_VIEWS:
+        return val
+    raise ValueError(f"camera_views must be one of {sorted(VALID_CAMERA_VIEWS)}, got {raw!r}")
+
+
+def parse_confidence_threshold(raw: Any, default: float = DEFAULT_DETECTION_CONFIDENCE_THRESHOLD) -> float:
+    """Parse and clamp a body detection confidence threshold into [0.0, 100.0]."""
+    if raw is None or isinstance(raw, bool):
+        return round(float(default), 2)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return round(float(default), 2)
+    if not math.isfinite(val):
+        return round(float(default), 2)
+    return round(max(MIN_DETECTION_CONFIDENCE_THRESHOLD, min(MAX_DETECTION_CONFIDENCE_THRESHOLD, val)), 2)
+
+
+def parse_depth_max_m(raw: Any, default: float = DEFAULT_DEPTH_MAX_M) -> float:
+    """Parse and clamp a maximum depth distance (meters) into [0.5, 40.0]."""
+    if raw is None or isinstance(raw, bool):
+        return round(float(default), 2)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return round(float(default), 2)
+    if not math.isfinite(val):
+        return round(float(default), 2)
+    return round(max(MIN_DEPTH_MAX_M, min(MAX_DEPTH_MAX_M, val)), 2)
+
+
 _DEPTH_RANK = {
     "none": 0,
     "performance": 1,
@@ -108,10 +156,13 @@ class PipelineProfile:
     need_color: bool = False
     need_depth: bool = False
     need_body: bool = False
+    need_secondary_views: bool = False
     body_format: str = "38"
     body_model: str = "accurate"
     origin_mode: str = "primary"
     rotate_180: bool = False
+    detection_confidence_threshold: float = DEFAULT_DETECTION_CONFIDENCE_THRESHOLD
+    depth_max_m: float = DEFAULT_DEPTH_MAX_M
 
 
 @dataclass
@@ -121,6 +172,7 @@ class ClientSession:
     modalities: Set[str]
     mode: str = "single"
     serial: Optional[str] = None
+    camera_views: str = "primary"
     resolution: str = "hd720"
     fps: int = 30
     depth_mode: str = "neural_light"
@@ -128,6 +180,8 @@ class ClientSession:
     body_model: str = "accurate"
     origin_mode: str = "primary"
     rotate_180: bool = False
+    detection_confidence_threshold: Optional[float] = None
+    depth_max_m: Optional[float] = None
     color_encoding: str = "jpeg"
     jpeg_quality: int = 80
     depth_encoding: str = "png16"
@@ -150,12 +204,83 @@ def pack_binary_frame(header: Dict[str, Any], color_bytes: bytes, depth_bytes: b
     return struct.pack("<I", len(hdr_bytes)) + hdr_bytes + color_bytes + depth_bytes
 
 
+def pack_multi_binary_frame(
+    header: Dict[str, Any],
+    view_entries: Sequence[Tuple[Dict[str, Any], bytes, Optional[str], bytes, Optional[str]]],
+) -> bytes:
+    """Pack a synchronized multi-camera binary frame.
+
+    Each item in *view_entries* is ``(view_meta, color_bytes, color_enc, depth_bytes, depth_enc)``.
+    The primary view is placed first so top-level ``color_len`` and ``depth_len`` always describe
+    the primary camera payload starting at byte offset 0, while ``header["camera_views"]``
+    describes exact byte offsets and lengths for every camera view in the payload.
+    """
+    chunks: List[bytes] = []
+    views_out: List[Dict[str, Any]] = []
+    offset = 0
+    prim_color_len = 0
+    prim_depth_len = 0
+    prim_color_enc: Optional[str] = None
+    prim_depth_enc: Optional[str] = None
+
+    for idx, (vmeta, c_bytes, c_enc, d_bytes, d_enc) in enumerate(view_entries):
+        entry = dict(vmeta)
+        c_off = offset
+        c_len = len(c_bytes)
+        if c_len > 0:
+            chunks.append(c_bytes)
+            offset += c_len
+        d_off = offset
+        d_len = len(d_bytes)
+        if d_len > 0:
+            chunks.append(d_bytes)
+            offset += d_len
+
+        entry["color_offset"] = c_off
+        entry["color_len"] = c_len
+        if c_enc is not None:
+            entry["color_encoding"] = c_enc
+        entry["depth_offset"] = d_off
+        entry["depth_len"] = d_len
+        if d_enc is not None:
+            entry["depth_encoding"] = d_enc
+        views_out.append(entry)
+
+        if idx == 0:
+            prim_color_len = c_len
+            prim_depth_len = d_len
+            prim_color_enc = c_enc
+            prim_depth_enc = d_enc
+
+    header["color_len"] = prim_color_len
+    header["depth_len"] = prim_depth_len
+    if prim_color_enc is not None:
+        header["color_encoding"] = prim_color_enc
+    if prim_depth_enc is not None:
+        header["depth_encoding"] = prim_depth_enc
+    header["payload_len"] = offset
+    header["camera_views"] = views_out
+
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    return struct.pack("<I", len(hdr_bytes)) + hdr_bytes + b"".join(chunks)
+
+
 class ZedServiceManager:
     """Manages on-demand ZED worker subprocess: 0 MiB container VRAM when idle, union-modality wake on demand."""
 
-    def __init__(self, idle_timeout_sec: float = 15.0, fusion_config_path: str = "/app/config/zed360_config.json") -> None:
+    def __init__(
+        self,
+        idle_timeout_sec: float = 15.0,
+        fusion_config_path: str = "/app/config/zed360_config.json",
+        default_detection_confidence_threshold: float = DEFAULT_DETECTION_CONFIDENCE_THRESHOLD,
+        default_depth_max_m: float = DEFAULT_DEPTH_MAX_M,
+    ) -> None:
         self.idle_timeout_sec = max(1.0, float(idle_timeout_sec))
         self.fusion_config_path = fusion_config_path
+        self.default_detection_confidence_threshold = parse_confidence_threshold(
+            default_detection_confidence_threshold, DEFAULT_DETECTION_CONFIDENCE_THRESHOLD
+        )
+        self.default_depth_max_m = parse_depth_max_m(default_depth_max_m, DEFAULT_DEPTH_MAX_M)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._mp_ctx = mp.get_context("spawn")
 
@@ -211,6 +336,8 @@ class ZedServiceManager:
         demand[2] = 1 if any("body" in s.modalities for s in sessions) else 0
         demand[3] = 1 if any("imu" in s.modalities for s in sessions) else 0
         demand[4] = 1 if sessions else 0
+        if len(demand) > 5:
+            demand[5] = 1 if any(s.camera_views == "all" for s in sessions) else 0
 
     def _compute_desired_profile_locked(self) -> Optional[PipelineProfile]:
         if not self._sessions:
@@ -223,6 +350,10 @@ class ZedServiceManager:
         need_color = any("color" in s.modalities for s in sessions)
         need_depth = any("depth" in s.modalities for s in sessions)
         need_body = any("body" in s.modalities for s in sessions)
+        need_secondary_views = (mode == "fusion") and any(
+            s.camera_views == "all" and ("color" in s.modalities or "depth" in s.modalities)
+            for s in sessions
+        )
         if need_depth or need_body:
             cand_depths = [s.depth_mode for s in sessions if ("depth" in s.modalities or "body" in s.modalities)]
             depth_mode = max(cand_depths, key=lambda d: _DEPTH_RANK.get(d, 4))
@@ -234,6 +365,28 @@ class ZedServiceManager:
         body_model = max((s.body_model for s in sessions), key=lambda m: _MODEL_RANK.get(m, 2))
         origin_mode = next((s.origin_mode for s in sessions if s.mode == "fusion"), "primary")
         rotate_180 = any(s.rotate_180 for s in sessions)
+        if need_body:
+            body_thresholds = [
+                (
+                    s.detection_confidence_threshold
+                    if s.detection_confidence_threshold is not None
+                    else self.default_detection_confidence_threshold
+                )
+                for s in sessions
+                if "body" in s.modalities
+            ]
+            det_conf = min(body_thresholds)
+        else:
+            det_conf = self.default_detection_confidence_threshold
+        if need_depth or need_body:
+            depth_limits = [
+                s.depth_max_m if s.depth_max_m is not None else self.default_depth_max_m
+                for s in sessions
+                if ("depth" in s.modalities or "body" in s.modalities)
+            ]
+            depth_max_m = max(depth_limits)
+        else:
+            depth_max_m = self.default_depth_max_m
         return PipelineProfile(
             mode=mode,
             serial=serial,
@@ -243,10 +396,13 @@ class ZedServiceManager:
             need_color=need_color,
             need_depth=need_depth,
             need_body=need_body,
+            need_secondary_views=need_secondary_views,
             body_format=body_format,
             body_model=body_model,
             origin_mode=origin_mode,
             rotate_180=rotate_180,
+            detection_confidence_threshold=det_conf,
+            depth_max_m=depth_max_m,
         )
 
     def _reconcile_state_locked(self) -> None:
@@ -279,6 +435,11 @@ class ZedServiceManager:
                 mods = {str(m).lower() for m in params["modalities"]} & VALID_MODALITIES
                 if mods:
                     sess.modalities = mods
+            if "camera_views" in params and params["camera_views"] is not None:
+                try:
+                    sess.camera_views = parse_camera_views(params["camera_views"], sess.camera_views)
+                except ValueError:
+                    pass
             for key in (
                 "mode",
                 "serial",
@@ -301,7 +462,32 @@ class ZedServiceManager:
                 sess.next_send_mono = 0.0
             if "rotate_180" in params and params["rotate_180"] is not None:
                 sess.rotate_180 = bool(params["rotate_180"])
+            if "detection_confidence_threshold" in params:
+                raw_conf = params["detection_confidence_threshold"]
+                if raw_conf is None:
+                    sess.detection_confidence_threshold = None
+                elif not isinstance(raw_conf, bool):
+                    try:
+                        val = float(raw_conf)
+                        if math.isfinite(val):
+                            sess.detection_confidence_threshold = parse_confidence_threshold(
+                                val, self.default_detection_confidence_threshold
+                            )
+                    except (TypeError, ValueError):
+                        pass
+            if "depth_max_m" in params:
+                raw_depth_max = params["depth_max_m"]
+                if raw_depth_max is None:
+                    sess.depth_max_m = None
+                elif not isinstance(raw_depth_max, bool):
+                    try:
+                        val = float(raw_depth_max)
+                        if math.isfinite(val):
+                            sess.depth_max_m = parse_depth_max_m(val, self.default_depth_max_m)
+                    except (TypeError, ValueError):
+                        pass
             self._sync_demand_locked()
+            self._reconcile_state_locked()
             self._reconcile_cond.notify_all()
 
     def unregister_session(self, session_id: str) -> None:
@@ -363,6 +549,7 @@ class ZedServiceManager:
                     "client_id": s.client_id,
                     "modalities": sorted(s.modalities),
                     "mode": s.mode,
+                    "camera_views": s.camera_views,
                     "frames_sent": s.frames_sent,
                     "frames_dropped": s.frames_dropped,
                 }
@@ -422,7 +609,7 @@ class ZedServiceManager:
 
     def _start_worker(self, prof: PipelineProfile) -> Dict[str, Any]:
         stop_ev = self._mp_ctx.Event()
-        demand = self._mp_ctx.Array("i", [0, 0, 0, 0, 0], lock=False)
+        demand = self._mp_ctx.Array("i", [0, 0, 0, 0, 0, 0], lock=False)
         ready_parent, ready_child = self._mp_ctx.Pipe(duplex=False)
         frame_parent, frame_child = self._mp_ctx.Pipe(duplex=False)
 
@@ -596,7 +783,12 @@ class ZedServiceManager:
                 if kind != "frame":
                     continue
 
-                _, base_meta, bodies_cache, imu_cache, color_pkt, depth_pkt = pkt
+                if len(pkt) >= 7:
+                    _, base_meta, bodies_cache, imu_cache, color_pkt, depth_pkt, views_pkt = pkt[:7]
+                else:
+                    _, base_meta, bodies_cache, imu_cache, color_pkt, depth_pkt = pkt[:6]
+                    views_pkt = None
+
                 now_mono = time.monotonic()
                 with self._lock:
                     self._last_fps = float(base_meta["sensor_fps"])
@@ -633,10 +825,33 @@ class ZedServiceManager:
                     d_shape, d_raw = depth_pkt
                     depth_arr = np.frombuffer(d_raw, dtype=np.uint16).reshape(d_shape)
 
-                jpeg_cache: Dict[int, bytes] = {}
-                raw_color_bytes: Optional[bytes] = None
-                png16_bytes: Optional[bytes] = None
-                raw_depth_bytes: Optional[bytes] = None
+                jpeg_cache: Dict[Tuple[str, int], bytes] = {}
+                png16_cache: Dict[str, bytes] = {}
+
+                def _encode_color(cache_key: str, pkt_c: Optional[Tuple[Tuple[int, ...], bytes]], arr_c: Optional[np.ndarray], enc: str, q: int) -> Tuple[bytes, Optional[str]]:
+                    if pkt_c is None:
+                        return b"", None
+                    if enc == "raw_bgrx":
+                        return pkt_c[1], "raw_bgrx"
+                    k = (cache_key, q)
+                    if k not in jpeg_cache:
+                        if arr_c is None:
+                            arr_c = np.frombuffer(pkt_c[1], dtype=np.uint8).reshape(pkt_c[0])
+                        ok, buf = cv2.imencode(".jpg", arr_c[:, :, :3], [int(cv2.IMWRITE_JPEG_QUALITY), q])
+                        jpeg_cache[k] = buf.tobytes() if ok else b""
+                    return jpeg_cache[k], "jpeg"
+
+                def _encode_depth(cache_key: str, pkt_d: Optional[Tuple[Tuple[int, ...], bytes]], arr_d: Optional[np.ndarray], enc: str) -> Tuple[bytes, Optional[str]]:
+                    if pkt_d is None:
+                        return b"", None
+                    if enc == "raw_u16":
+                        return pkt_d[1], "raw_u16"
+                    if cache_key not in png16_cache:
+                        if arr_d is None:
+                            arr_d = np.frombuffer(pkt_d[1], dtype=np.uint16).reshape(pkt_d[0])
+                        ok, buf = cv2.imencode(".png", arr_d, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+                        png16_cache[cache_key] = buf.tobytes() if ok else b""
+                    return png16_cache[cache_key], "png16"
 
                 for sess in due:
                     sess.last_sent_mono = now_mono
@@ -647,40 +862,55 @@ class ZedServiceManager:
                     if "imu" in sess.modalities and imu_cache is not None:
                         hdr["imu"] = imu_cache
 
-                    if not sess.needs_binary_frame():
-                        payload: Any = ("text", json.dumps(hdr, separators=(",", ":")))
+                    if sess.camera_views == "all" and views_pkt is not None:
+                        if not sess.needs_binary_frame():
+                            hdr["camera_views"] = [dict(vm) for vm, _, _ in views_pkt]
+                            payload: Any = ("text", json.dumps(hdr, separators=(",", ":")))
+                        else:
+                            packed_entries: List[Tuple[Dict[str, Any], bytes, Optional[str], bytes, Optional[str]]] = []
+                            for v_meta, v_cpkt, v_dpkt in views_pkt:
+                                sn = str(v_meta["serial"])
+                                is_prim = bool(v_meta.get("is_primary"))
+                                c_b, c_e = (
+                                    _encode_color(
+                                        "__primary__" if is_prim else sn,
+                                        v_cpkt,
+                                        color_arr if is_prim else None,
+                                        sess.color_encoding,
+                                        sess.jpeg_quality,
+                                    )
+                                    if "color" in sess.modalities
+                                    else (b"", None)
+                                )
+                                d_b, d_e = (
+                                    _encode_depth(
+                                        "__primary__" if is_prim else sn,
+                                        v_dpkt,
+                                        depth_arr if is_prim else None,
+                                        sess.depth_encoding,
+                                    )
+                                    if "depth" in sess.modalities
+                                    else (b"", None)
+                                )
+                                packed_entries.append((v_meta, c_b, c_e, d_b, d_e))
+                            payload = ("bytes", pack_multi_binary_frame(hdr, packed_entries))
+                    elif not sess.needs_binary_frame():
+                        payload = ("text", json.dumps(hdr, separators=(",", ":")))
                     else:
-                        c_bytes = b""
-                        d_bytes = b""
-                        if "color" in sess.modalities and color_arr is not None:
-                            if sess.color_encoding == "raw_bgrx":
-                                if raw_color_bytes is None:
-                                    raw_color_bytes = color_pkt[1]
-                                c_bytes = raw_color_bytes
-                                hdr["color_encoding"] = "raw_bgrx"
-                            else:
-                                q = sess.jpeg_quality
-                                if q not in jpeg_cache:
-                                    ok, enc = cv2.imencode(
-                                        ".jpg", color_arr[:, :, :3], [int(cv2.IMWRITE_JPEG_QUALITY), q]
-                                    )
-                                    jpeg_cache[q] = enc.tobytes() if ok else b""
-                                c_bytes = jpeg_cache[q]
-                                hdr["color_encoding"] = "jpeg"
-                        if "depth" in sess.modalities and depth_arr is not None:
-                            if sess.depth_encoding == "raw_u16":
-                                if raw_depth_bytes is None:
-                                    raw_depth_bytes = depth_pkt[1]
-                                d_bytes = raw_depth_bytes
-                                hdr["depth_encoding"] = "raw_u16"
-                            else:
-                                if png16_bytes is None:
-                                    ok, enc = cv2.imencode(
-                                        ".png", depth_arr, [int(cv2.IMWRITE_PNG_COMPRESSION), 1]
-                                    )
-                                    png16_bytes = enc.tobytes() if ok else b""
-                                d_bytes = png16_bytes
-                                hdr["depth_encoding"] = "png16"
+                        c_bytes, c_enc = (
+                            _encode_color("__primary__", color_pkt, color_arr, sess.color_encoding, sess.jpeg_quality)
+                            if "color" in sess.modalities
+                            else (b"", None)
+                        )
+                        if c_enc is not None:
+                            hdr["color_encoding"] = c_enc
+                        d_bytes, d_enc = (
+                            _encode_depth("__primary__", depth_pkt, depth_arr, sess.depth_encoding)
+                            if "depth" in sess.modalities
+                            else (b"", None)
+                        )
+                        if d_enc is not None:
+                            hdr["depth_encoding"] = d_enc
                         payload = ("bytes", pack_binary_frame(hdr, c_bytes, d_bytes))
 
                     self._loop.call_soon_threadsafe(self._enqueue_on_loop, sess, payload)
